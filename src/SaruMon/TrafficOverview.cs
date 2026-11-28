@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
-using System.Net.Sockets;
 using SaruMon.Core;
 using SaruMon.Monitoring;
 using static SaruMon.DashboardStyle;
@@ -14,7 +13,7 @@ internal sealed class TrafficOverview : UserControl
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = 2000 };
     private readonly Func<IPAddress[], IReadOnlyList<TcpConnectionInfo>> readTcp;
     private readonly Func<IPAddress[], IReadOnlyList<UdpEndpointInfo>> readUdp;
-    private readonly ReverseDnsResolver resolver;
+    private readonly VisibleReverseDns dns;
     private readonly TrafficGraph graph = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 4) };
     private readonly Label receive = Caption();
     private readonly Label send = Caption();
@@ -30,7 +29,6 @@ internal sealed class TrafficOverview : UserControl
     private (string Id, string Addresses)? selection;
     private IPAddress[] addresses = [];
     private LiveSnapshot? snapshot;
-    private CancellationTokenSource? dnsCancellation;
     private bool byDestination;
     private bool updating;
     private bool reading;
@@ -41,7 +39,9 @@ internal sealed class TrafficOverview : UserControl
     {
         this.readTcp = readTcp ?? TcpConnections.ReadWithOwners;
         this.readUdp = readUdp ?? UdpEndpoints.ReadWithOwners;
-        this.resolver = resolver ?? new ReverseDnsResolver();
+        dns = new VisibleReverseDns(
+            () => !updating && reverseDns.Checked && Visible && IsHandleCreated && !Disposing && !IsDisposed,
+            DnsAddresses, RenderConnections, resolver);
         Dock = DockStyle.Fill;
         BackColor = Canvas;
         ForeColor = Ink;
@@ -81,14 +81,14 @@ internal sealed class TrafficOverview : UserControl
         reset.Click += (_, _) => ResetRequested?.Invoke(this, EventArgs.Empty);
         reverseDns.CheckedChanged += (_, _) =>
         {
-            if (!reverseDns.Checked) CancelDns();
+            if (!reverseDns.Checked) dns.Cancel();
             RenderConnections();
             ReverseDnsChanged?.Invoke(this, EventArgs.Empty);
         };
         overview.Control.SelectionChanged += (_, _) => { if (!updating) RenderDetails(); };
         details.Control.SelectionChanged += (_, _) => { if (!updating) RenderEndpoint(); };
-        overview.Control.Scroll += (_, _) => StartDns();
-        details.Control.Scroll += (_, _) => StartDns();
+        overview.Control.Scroll += (_, _) => dns.Start();
+        details.Control.Scroll += (_, _) => dns.Start();
         details.Control.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders;
         details.Control.ShowCellToolTips = false;
         ProcessContextMenu.Attach(overview, Owners);
@@ -105,7 +105,7 @@ internal sealed class TrafficOverview : UserControl
             else
             {
                 refresh.Stop();
-                CancelDns();
+                dns.Cancel();
                 revision++;
             }
         };
@@ -147,7 +147,7 @@ internal sealed class TrafficOverview : UserControl
     protected override void OnHandleDestroyed(EventArgs e)
     {
         if (!Disposing && !IsDisposed) refresh.Stop();
-        CancelDns();
+        dns.Cancel();
         revision++;
         base.OnHandleDestroyed(e);
     }
@@ -161,7 +161,7 @@ internal sealed class TrafficOverview : UserControl
         selection = key;
         addresses = next;
         revision++;
-        CancelDns();
+        dns.Cancel();
         snapshot = null;
         RenderConnections();
         if (Visible && IsHandleCreated && next.Length > 0)
@@ -297,66 +297,20 @@ internal sealed class TrafficOverview : UserControl
         }
         finally { updating = false; }
         RenderEndpoint();
-        StartDns();
+        dns.Start();
     }
 
     private string? HostName(LiveSocket row) =>
-        reverseDns.Checked && !row.IsUdp && resolver.TryGetCached(row.DisplayAddress, out var name) && name is not null
-            ? name : null;
+        reverseDns.Checked && !row.IsUdp ? dns.CachedName(row.DisplayAddress) : null;
 
     private string AddressLabel(LiveSocket row) =>
         HostName(row) is { } name ? $"{row.Address}{Environment.NewLine}{name}" : row.Address;
 
-    private IPAddress[] DnsCandidates()
+    private IEnumerable<IPAddress> DnsAddresses()
     {
         var grid = byDestination ? overview : details;
-        var first = grid.Control.FirstDisplayedScrollingRowIndex;
-        if (first < 0) return [];
-
-        var count = grid.Control.DisplayedRowCount(includePartialRow: true);
-        return Enumerable.Range(first, count)
-            .Select(index => (grid.RowAt(index)?.Value as LiveSocket[])?.FirstOrDefault())
-            .Where(row => row is { IsUdp: false }).Select(row => row!.DisplayAddress)
-            .Distinct().Where(ip => !resolver.TryGetCached(ip, out _)).Take(4).ToArray();
-    }
-
-    private void StartDns()
-    {
-        if (updating || !reverseDns.Checked || dnsCancellation is not null || !Visible || !IsHandleCreated || Disposing || IsDisposed) return;
-        var pending = DnsCandidates();
-        if (pending.Length == 0) return;
-        dnsCancellation = new CancellationTokenSource();
-        _ = ResolveNamesAsync(pending, dnsCancellation);
-    }
-
-    private async Task ResolveNamesAsync(IPAddress[] pending, CancellationTokenSource cancellation)
-    {
-        try
-        {
-            while (pending.Length > 0)
-            {
-                var names = await Task.WhenAll(pending.Select(ip => resolver.ResolveAsync(ip, cancellation.Token)));
-                if (cancellation.IsCancellationRequested || Disposing || IsDisposed || !Visible) return;
-                if (names.Any(name => name is not null)) RenderConnections();
-                pending = DnsCandidates();
-            }
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-        catch (Exception ex) when (ex is SocketException or ArgumentException or InvalidOperationException)
-        {
-            Debug.WriteLine("SaruMon reverse DNS: " + ex);
-        }
-        finally
-        {
-            if (ReferenceEquals(dnsCancellation, cancellation)) dnsCancellation = null;
-            cancellation.Dispose();
-        }
-    }
-
-    private void CancelDns()
-    {
-        dnsCancellation?.Cancel();
-        dnsCancellation = null;
+        return grid.DisplayedRows().Select(row => (row.Value as LiveSocket[])?.FirstOrDefault())
+            .Where(row => row is { IsUdp: false }).Select(row => row!.DisplayAddress);
     }
 
     private static ResultRow DetailRow(object key, string label, LiveSocket[] rows)
@@ -403,7 +357,7 @@ internal sealed class TrafficOverview : UserControl
     {
         if (disposing)
         {
-            CancelDns();
+            dns.Cancel();
             refresh.Dispose();
         }
         base.Dispose(disposing);

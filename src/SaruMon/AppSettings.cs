@@ -10,6 +10,7 @@ internal sealed class AppSettings
     public bool UnicastOnlyIndicator { get; set; }
     public bool TcpActivityIndicator { get; set; }
     public bool ReverseDnsEnabled { get; set; }
+    public bool InvestigationReverseDnsEnabled { get; set; }
 
     public static AppSettings Load()
     {

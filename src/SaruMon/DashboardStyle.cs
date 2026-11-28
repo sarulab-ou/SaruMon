@@ -80,7 +80,14 @@ internal sealed class ResultGrid
 
     internal ResultRow? Selected => Control.CurrentCell is { RowIndex: var index } ? RowAt(index) : null;
 
-    internal ResultRow? RowAt(int index) => index >= 0 && index < rows.Length ? rows[index] : null;
+    private ResultRow? RowAt(int index) => index >= 0 && index < rows.Length ? rows[index] : null;
+
+    internal IEnumerable<ResultRow> DisplayedRows()
+    {
+        var first = Control.FirstDisplayedScrollingRowIndex;
+        if (first < 0) return [];
+        return rows.Skip(first).Take(Control.DisplayedRowCount(includePartialRow: true));
+    }
 
     internal void Headers(params string[] names)
     {

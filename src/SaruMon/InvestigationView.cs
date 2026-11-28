@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net;
 using SaruMon.Core;
 using SaruMon.Monitoring;
@@ -8,6 +9,7 @@ namespace SaruMon;
 internal sealed class InvestigationView : UserControl
 {
     private readonly TrafficMonitorClient client = new(MonitoringMode.Investigation);
+    private readonly VisibleReverseDns dns;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
     private readonly TrafficGraph graph = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 4) };
     private readonly Button start = ActionButton("記録開始（管理者）", accent: true);
@@ -16,6 +18,7 @@ internal sealed class InvestigationView : UserControl
     private readonly Button save = ActionButton("調査レポート…");
     private readonly Button csv = ActionButton("全件CSV…");
     private readonly Button back = ActionButton("← 宛先一覧");
+    private readonly CheckBox reverseDns = new() { Text = "DNSで逆引き", AutoSize = true, Margin = new Padding(8, 5, 0, 0) };
     private readonly Label status = Caption();
     private readonly Label breakdownTitle = Caption();
     private readonly TextBox details = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, WordWrap = false, BorderStyle = BorderStyle.None,
@@ -36,8 +39,11 @@ internal sealed class InvestigationView : UserControl
     private int order;
     private string? notice;
 
-    internal InvestigationView()
+    internal InvestigationView(ReverseDnsResolver? resolver = null)
     {
+        dns = new VisibleReverseDns(
+            () => reverseDns.Checked && !updatingTables && !ending && Visible && IsHandleCreated && !Disposing && !IsDisposed,
+            DnsAddresses, RenderTables, resolver);
         Dock = DockStyle.Fill;
         BackColor = Canvas;
         ForeColor = Ink;
@@ -48,7 +54,7 @@ internal sealed class InvestigationView : UserControl
         layout.Controls.Add(Strip(start, stop, reset, save, csv), 0, 0);
         layout.Controls.Add(status, 0, 1);
         layout.Controls.Add(graph, 0, 2);
-        layout.Controls.Add(Strip([.. groupButtons, Caption("並べ替え　"), .. sortButtons]), 0, 3);
+        layout.Controls.Add(Strip([.. groupButtons, Caption("並べ替え　"), .. sortButtons, reverseDns]), 0, 3);
         var tables = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
         tables.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
         tables.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
@@ -67,6 +73,13 @@ internal sealed class InvestigationView : UserControl
         reset.Click += async (_, _) => await ResetRecordingAsync();
         save.Click += (_, _) => ShowReport();
         csv.Click += async (_, _) => await SaveCsvAsync();
+        reverseDns.CheckedChanged += (_, _) =>
+        {
+            if (!reverseDns.Checked) dns.Cancel();
+            layout.RowStyles[5].Height = reverseDns.Checked ? 72 : 52;
+            RenderTables();
+            ReverseDnsChanged?.Invoke(this, EventArgs.Empty);
+        };
         for (var i = 0; i < groupButtons.Length; i++)
         {
             var index = i;
@@ -77,7 +90,7 @@ internal sealed class InvestigationView : UserControl
             var index = i;
             sortButtons[i].Click += (_, _) => { order = index; RenderChoices(); RenderTables(); };
         }
-        primary.Control.SelectionChanged += (_, _) =>
+        primary.Control.CurrentCellChanged += (_, _) =>
         {
             if (updatingTables) return;
             expandedAddress = null;
@@ -89,15 +102,30 @@ internal sealed class InvestigationView : UserControl
             if (e.KeyCode != Keys.Enter || !OpenDestination()) return;
             e.Handled = e.SuppressKeyPress = true;
         };
-        secondary.Control.SelectionChanged += (_, _) => { if (!updatingTables) ShowDetails(); };
+        secondary.Control.CurrentCellChanged += (_, _) => { if (!updatingTables) ShowDetails(); };
+        primary.Control.Scroll += (_, _) => dns.Start();
+        secondary.Control.Scroll += (_, _) => dns.Start();
         ProcessContextMenu.Attach(primary, GetProcessTargets);
         ProcessContextMenu.Attach(secondary, GetProcessTargets);
         back.Click += (_, _) => { expandedAddress = null; RenderBreakdown(); };
         timer.Tick += (_, _) => ReadRecording();
-        VisibleChanged += (_, _) => { if (Visible && !ending) RenderTables(); };
+        VisibleChanged += (_, _) =>
+        {
+            if (Visible && !ending) RenderTables();
+            else dns.Cancel();
+        };
         RenderChoices();
         RenderStatus();
     }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    internal bool ReverseDnsEnabled
+    {
+        get => reverseDns.Checked;
+        set => reverseDns.Checked = value;
+    }
+
+    internal event EventHandler? ReverseDnsChanged;
 
     private static IEnumerable<ProcessTarget> GetProcessTargets(object value)
     {
@@ -222,6 +250,7 @@ internal sealed class InvestigationView : UserControl
 
     private void ReplaceRecording(InvestigationRecord? next)
     {
+        dns.Cancel();
         recording = next;
         lastSnapshot = null;
         expandedAddress = null;
@@ -287,7 +316,8 @@ internal sealed class InvestigationView : UserControl
         try
         {
             primary.Headers(byAddress ? "宛先IP" : "アプリ", "上り", "下り", "最終観測");
-            primary.Set(Sort(groups).Select(GroupRow).ToArray());
+            SetAddressLayout(primary, byAddress);
+            primary.Set(Sort(groups).Select(group => GroupRow(group, byAddress)).ToArray());
         }
         finally { updatingTables = false; }
         RenderBreakdown();
@@ -320,13 +350,15 @@ internal sealed class InvestigationView : UserControl
             {
                 breakdownTitle.Text = "宛先IP · ダブルクリックで内訳";
                 secondary.Headers("宛先IP", "上り", "下り", "最終観測");
-                secondary.Set(Sort(InvestigationReport.Destinations(detailRows)).Select(GroupRow).ToArray());
+                SetAddressLayout(secondary, true);
+                secondary.Set(Sort(InvestigationReport.Destinations(detailRows)).Select(group => GroupRow(group, true)).ToArray());
             }
             else
             {
                 var address = destinations ? expandedAddress : group?.Label;
                 breakdownTitle.Text = address is null ? "通信の内訳" : $"{address} の内訳";
                 secondary.Headers("アプリ / PID", "種別", "ポート", "上り", "下り");
+                SetAddressLayout(secondary, false);
                 secondary.Set(Sort(detailRows.Where(row => row.Key.Address == address)).Select(row => new ResultRow(row.Key, row,
                     [$"{InvestigationReport.ApplicationLabel(row)} / {InvestigationReport.Pid(row)}", InvestigationReport.Protocol(row.Key.Protocol),
                         row.Key.Port.ToString(), MainForm.FormatBytes(row.Sent, compact: true),
@@ -335,7 +367,30 @@ internal sealed class InvestigationView : UserControl
         }
         finally { updatingTables = false; }
         ShowDetails();
+        dns.Start();
     }
+
+    private void SetAddressLayout(ResultGrid grid, bool addresses)
+    {
+        var wrap = addresses && reverseDns.Checked;
+        grid.Control.Columns[0].DefaultCellStyle.WrapMode = wrap ? DataGridViewTriState.True : DataGridViewTriState.False;
+        grid.Control.AutoSizeRowsMode = wrap
+            ? DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders : DataGridViewAutoSizeRowsMode.None;
+    }
+
+    private IEnumerable<IPAddress> DnsAddresses()
+    {
+        if (grouping == 0 && expandedAddress is { } expanded)
+            return IPAddress.TryParse(expanded, out var ip) ? [ip] : [];
+
+        var grid = grouping == 1 ? primary : secondary;
+        return grid.DisplayedRows()
+            .Select(row => row.Value is InvestigationGroup group && IPAddress.TryParse(group.Key, out var address) ? address : null)
+            .OfType<IPAddress>();
+    }
+
+    private string? HostName(string? address) =>
+        reverseDns.Checked && IPAddress.TryParse(address, out var ip) ? dns.CachedName(ip) : null;
 
     private bool OpenDestination()
     {
@@ -347,9 +402,17 @@ internal sealed class InvestigationView : UserControl
 
     private void ShowDetails()
     {
-        details.Text = secondary.Selected?.Value is InvestigationRow row
+        var selection = secondary.Selected?.Value;
+        var summary = selection is InvestigationRow row
             ? $"{row.Path ?? "実行ファイル未確認"}  ·  PID {InvestigationReport.Pid(row)}\r\n初回 {DisplayTime(row.FirstSeen)}  /  最終 {DisplayTime(row.LastSeen)}  ·  上り TCP＋UDP / 下り TCP"
             : "上りは TCP＋UDP、下りは観測した TCP。UDP の下りは「—」。";
+        var address = selection switch
+        {
+            InvestigationRow item => item.Key.Address,
+            InvestigationGroup group => group.Key,
+            _ => grouping == 1 ? (primary.Selected?.Value as InvestigationGroup)?.Key : expandedAddress
+        };
+        details.Text = HostName(address) is { } name ? $"{summary}\r\n宛先 {address}  ·  {name}" : summary;
     }
 
     private IOrderedEnumerable<InvestigationGroup> Sort(IEnumerable<InvestigationGroup> groups) =>
@@ -368,8 +431,9 @@ internal sealed class InvestigationView : UserControl
             _ => rows.OrderByDescending(row => row.LastSeen)
         }).ThenBy(row => row.Key.Process.Pid).ThenBy(row => row.Key.Port).ThenBy(row => row.Key.Protocol);
 
-    private static ResultRow GroupRow(InvestigationGroup group) => new(group.Key, group,
-        [group.Label, MainForm.FormatBytes(group.Sent, compact: true),
+    private ResultRow GroupRow(InvestigationGroup group, bool address) => new(group.Key, group,
+        [address && HostName(group.Key) is { } name ? $"{group.Label}{Environment.NewLine}{name}" : group.Label,
+            MainForm.FormatBytes(group.Sent, compact: true),
             group.IncludesTcp ? MainForm.FormatBytes(group.Received, compact: true) : "—", group.LastSeen.ToLocalTime().ToString("HH:mm:ss")]);
 
     private void ShowReport()
@@ -453,6 +517,7 @@ internal sealed class InvestigationView : UserControl
     internal async Task ShutdownAsync()
     {
         ending = true;
+        dns.Cancel();
         timer.Stop();
         try { await client.DisposeAsync(); }
         catch
@@ -463,10 +528,17 @@ internal sealed class InvestigationView : UserControl
         }
     }
 
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        dns.Cancel();
+        base.OnHandleDestroyed(e);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            dns.Cancel();
             timer.Dispose();
             if (!ending) _ = ShutdownAfterDisposeAsync();
         }
