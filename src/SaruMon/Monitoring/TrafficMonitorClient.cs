@@ -23,6 +23,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     private IReadOnlyList<TcpPeerInfo> tcpSnapshot = Array.Empty<TcpPeerInfo>();
     private TcpTrafficSnapshot? tcpTraffic;
     private InvestigationSnapshot? investigationSnapshot;
+    private readonly SocketActivityIndex socketActivity = new();
     private string? error;
     private bool running;
     private bool disposed;
@@ -45,6 +46,11 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     public InvestigationSnapshot? InvestigationSnapshot => Volatile.Read(ref investigationSnapshot);
     public string? Error => Volatile.Read(ref error);
     public long DroppedEvents => Interlocked.Read(ref droppedEvents);
+
+    internal SocketActivitySnapshot? ReadSocketActivity(long cutoff)
+    {
+        lock (snapshotGate) return IsRunning ? socketActivity.Since(cutoff) : null;
+    }
 
     public async Task StartAsync(IReadOnlyCollection<IPAddress> addresses, CancellationToken token)
     {
@@ -185,6 +191,9 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
                 TrafficWireProtocol.ValidateSnapshot(message, mode);
                 lock (snapshotGate)
                 {
+                    // A report reset can race the previous batch. Its socket activity is still usable.
+                    if (investigation is not null && message.Revision <= revision)
+                        socketActivity.Add(message.SocketActivity ?? [], message.SocketActivityIncomplete);
                     if (message.Revision != revision) continue;
                     if (mode == MonitoringMode.Udp) Volatile.Write(ref udpSnapshot, Array.AsReadOnly(message.UdpFlows!));
                     else if (mode == MonitoringMode.Tcp)
@@ -305,6 +314,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
         Volatile.Write(ref tcpSnapshot, Array.Empty<TcpPeerInfo>());
         Volatile.Write(ref tcpTraffic, null);
         Volatile.Write(ref investigationSnapshot, null);
+        lock (snapshotGate) socketActivity.Clear();
     }
 
     internal static string SafeError(string? message) => string.IsNullOrWhiteSpace(message) ? "通信監視に失敗しました。"

@@ -198,15 +198,18 @@ internal static class TrafficMonitorHelper
             var lostBuffers = loss.Buffers != logLossBaseline.Buffers;
             if (investigation is not null)
             {
-                if (loss != lastInvestigationLoss)
+                var observationLoss = loss != lastInvestigationLoss;
+                if (observationLoss)
                 {
                     investigation.ForgetProcessIdentities();
                     lastInvestigationLoss = loss;
                 }
                 var updates = investigation.TakeUpdates(out var omitted);
+                var activity = investigation.TakeSocketActivity(out var activityIncomplete);
                 return new TrafficMessage("snapshot", Revision: revision, Mode: arguments.Mode,
                     DroppedEvents: InvestigationCapture.Add(omitted, lostEvents), CaptureLoss: failed || lostBuffers,
-                    InvestigationRows: updates, SampledAt: DateTimeOffset.UtcNow);
+                    InvestigationRows: updates, SampledAt: DateTimeOffset.UtcNow, SocketActivity: activity,
+                    SocketActivityIncomplete: failed || observationLoss || activityIncomplete);
             }
             var dropped = udpTracker?.DroppedEvents ?? tcpTracker!.DroppedEvents;
             var totalDropped = dropped > long.MaxValue - lostEvents ? long.MaxValue : dropped + lostEvents;
@@ -236,7 +239,9 @@ internal static class TrafficMonitorHelper
                 var more = end < rows.Length;
                 await channel!.WriteAsync(message with
                 {
-                    InvestigationRows = rows[offset..end], Chunk = chunk++, More = more, Final = message.Final && !more
+                    InvestigationRows = rows[offset..end], Chunk = chunk++, More = more, Final = message.Final && !more,
+                    SocketActivity = offset == 0 ? message.SocketActivity : null,
+                    SocketActivityIncomplete = offset == 0 && message.SocketActivityIncomplete
                 }, token).ConfigureAwait(false);
             }
         }

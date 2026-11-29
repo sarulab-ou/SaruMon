@@ -103,6 +103,7 @@ internal sealed class MainForm : Form
         var trafficPage = new TabPage("通信量") { BackColor = DashboardStyle.Canvas };
         var investigationPage = new TabPage("調査") { BackColor = DashboardStyle.Canvas };
         var tasksPage = new TabPage("タスク") { BackColor = DashboardStyle.Canvas };
+        overview.ReadSocketActivity = investigation.ReadSocketActivity;
         overview.ReverseDnsEnabled = settings.ReverseDnsEnabled;
         overview.ReverseDnsChanged += (_, _) =>
         {

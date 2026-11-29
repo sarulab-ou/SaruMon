@@ -1,4 +1,5 @@
 using System.Net;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
 using Microsoft.Diagnostics.Tracing;
@@ -22,6 +23,7 @@ internal static class InvestigationTests
         capture.Attach(source);
         var consumer = Task.Run(() => source.Process());
         var ports = new List<(IPAddress Remote, int Port)>();
+        var expectedActivity = new List<(long Cutoff, SocketActivityKey Tcp, SocketActivityKey Udp)>();
         try
         {
             foreach (var (local, remote) in peers)
@@ -35,6 +37,7 @@ internal static class InvestigationTests
                 var data = new byte[64];
                 await tcp.GetStream().WriteAsync(data, timeout.Token);
                 await accepted.GetStream().ReadExactlyAsync(data, timeout.Token);
+                var cutoff = Stopwatch.GetTimestamp();
                 await accepted.GetStream().WriteAsync(data, timeout.Token);
                 await tcp.GetStream().ReadExactlyAsync(data, timeout.Token);
                 using var receiver = new UdpClient(destination);
@@ -42,6 +45,9 @@ internal static class InvestigationTests
                 await sender.SendAsync(data, destination, timeout.Token);
                 await receiver.ReceiveAsync(timeout.Token);
                 ports.Add((remote, destination.Port));
+                expectedActivity.Add((cutoff,
+                    new SocketActivityKey(local, ((IPEndPoint)tcp.Client.LocalEndPoint!).Port, remote, destination.Port, Environment.ProcessId),
+                    new SocketActivityKey(local, ((IPEndPoint)sender.Client.LocalEndPoint!).Port, null, 0, Environment.ProcessId)));
             }
         }
         finally
@@ -60,7 +66,15 @@ internal static class InvestigationTests
                 "Expected both attributed protocols and TCP directions for " + remote.AddressFamily);
         }
         Assert(dropped == 0 && session.Loss == default, "ETW smoke data must be complete.");
-        Console.WriteLine("PASS: real ETW IPv4/IPv6 TCP and UDP, remote ports, process paths and destination groups.");
+        var index = new SocketActivityIndex();
+        index.Add(capture.TakeSocketActivity(out var incomplete), incomplete);
+        foreach (var (cutoff, tcp, udp) in expectedActivity)
+        {
+            var activity = index.Since(cutoff);
+            Assert(!activity.Incomplete && activity.Keys.Contains(tcp) && activity.Keys.Contains(udp),
+                "Expected actual TCP reception and UDP sending after the cutoff to identify their local ports.");
+        }
+        Console.WriteLine("PASS: real ETW IPv4/IPv6 TCP and UDP, exact socket activity, process paths and destination groups.");
         return 0;
     }
 
@@ -74,7 +88,8 @@ internal static class InvestigationTests
         ValidatesWireRowsAndStartupMatches();
         RetainsCumulativeRowsAcrossBatchesAndStop();
         ResetsCaptureAndRejectsBufferedEvents();
-        return 8;
+        TracksSocketActivitySeparatelyFromReports();
+        return 9;
     }
 
     private static void CombinesTcpAndUdpByAddress()
@@ -337,5 +352,42 @@ internal static class InvestigationTests
     private static void Assert(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private static void TracksSocketActivitySeparatelyFromReports()
+    {
+        var local = IPAddress.Parse("fe80::10%7");
+        var remote = IPAddress.Parse("2001:db8::20");
+        var capture = new InvestigationCapture([local], capacity: 1, resolve: (_, _) => (Started.UtcTicks, null));
+        capture.Record(InvestigationProtocol.Tcp, 10, local, remote, 443, 32, false, Started, 10, 50001);
+        capture.Record(InvestigationProtocol.Tcp, 10, local, remote, 443, 32, true, Started, 20, 50002);
+        capture.Record(InvestigationProtocol.Tcp, 10, local, remote, 443, 1, false, Started, 19, 50002);
+        capture.Record(InvestigationProtocol.Tcp, 10, local, remote, 443, 0, true, Started, 21, 50001);
+        capture.Record(InvestigationProtocol.Udp, 10, local, remote, 53, 8, false, Started, 22, 5353);
+        capture.ResetLog(25);
+        Assert(capture.TakeUpdates(out _).Length == 0, "The report reset must still clear only report rows.");
+        var activity = capture.TakeSocketActivity(out var incomplete);
+        var message = new TrafficMessage("snapshot", Revision: 1, Mode: MonitoringMode.Investigation,
+            InvestigationRows: [], SampledAt: Started, SocketActivity: activity);
+        var json = System.Text.Json.JsonSerializer.Serialize(message, TrafficWireProtocol.JsonOptions);
+        var roundTrip = TrafficWireProtocol.Deserialize(json);
+        TrafficWireProtocol.ValidateSnapshot(roundTrip, MonitoringMode.Investigation);
+        var index = new SocketActivityIndex(capacity: 2);
+        index.Add(roundTrip.SocketActivity!, incomplete);
+        var observed = index.Since(20);
+        var tcp = new SocketActivityKey(IPAddress.Parse("fe80::10"), 50002, remote, 443, 10);
+        var udp = new SocketActivityKey(IPAddress.Parse("fe80::10"), 5353, null, 0, 10);
+        Assert(!observed.Incomplete && observed.Keys.SetEquals([tcp, udp]),
+            "Only sockets with actual traffic after the cutoff return, even at the same peer and process.");
+        Assert(index.Since(10).Incomplete && capture.TakeSocketActivity(out _).Length == 0,
+            "Eviction must be bounded and disclosed, and outgoing batches must be drained.");
+        try
+        {
+            TrafficWireProtocol.ValidateSnapshot(roundTrip with { Chunk = 1 }, MonitoringMode.Investigation);
+            throw new InvalidOperationException("A continuation chunk must reject socket activity.");
+        }
+        catch (InvalidDataException) { }
+        index.Clear();
+        Assert(index.Since(1) is { Keys.Count: 0, Incomplete: false }, "A new capture must start with no socket activity.");
     }
 }

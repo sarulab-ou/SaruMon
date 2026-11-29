@@ -1,6 +1,6 @@
 using System.Net;
-using System.Net.Sockets;
 using Microsoft.Diagnostics.Tracing;
+using static SaruMon.Monitoring.SocketActivityKey;
 
 namespace SaruMon.Monitoring;
 
@@ -20,11 +20,13 @@ internal sealed class InvestigationCapture
     private readonly Dictionary<int, Identity> identities = new();
     private readonly Dictionary<(InvestigationProcess Process, IPAddress Address, int Port, InvestigationProtocol Protocol), Entry> entries = new();
     private readonly HashSet<Entry> dirty = new();
+    private readonly Dictionary<SocketActivityKey, long> socketActivity = new();
     private readonly object gate = new();
     private readonly int capacity;
     private readonly Func<int, DateTimeOffset, (long Started, string? Path)> resolve;
     private long dropped;
     private long logCutoff = long.MinValue;
+    private bool socketActivityIncomplete;
 
     internal InvestigationCapture(IEnumerable<IPAddress> addresses, int capacity = TrafficWireProtocol.MaxEntries,
         Func<int, DateTimeOffset, (long Started, string? Path)>? resolve = null)
@@ -34,28 +36,21 @@ internal sealed class InvestigationCapture
         this.resolve = resolve ?? ResolveProcess;
     }
 
-    private static IPAddress Normalize(IPAddress address)
-    {
-        if (address.IsIPv4MappedToIPv6) return address.MapToIPv4();
-        // The ETW event does not carry an IPv6 zone ID.
-        return address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0
-            ? new IPAddress(address.GetAddressBytes()) : address;
-    }
-
     internal void Attach(ETWTraceEventSource source)
     {
         source.Kernel.ProcessStart += data => ProcessChanged(data.ProcessID, TrafficMonitorHelper.CaptureTimestamp(data), data.TimeStamp, true);
         source.Kernel.ProcessStop += data => ProcessChanged(data.ProcessID, TrafficMonitorHelper.CaptureTimestamp(data), data.TimeStamp, false);
-        source.Kernel.TcpIpSend += data => OnTraffic(data, data.saddr, data.daddr, data.dport, data.size, false, InvestigationProtocol.Tcp);
-        source.Kernel.TcpIpSendIPV6 += data => OnTraffic(data, data.saddr, data.daddr, data.dport, data.size, false, InvestigationProtocol.Tcp);
-        source.Kernel.TcpIpRecv += data => OnTraffic(data, data.saddr, data.daddr, data.dport, data.size, true, InvestigationProtocol.Tcp);
-        source.Kernel.TcpIpRecvIPV6 += data => OnTraffic(data, data.saddr, data.daddr, data.dport, data.size, true, InvestigationProtocol.Tcp);
-        source.Kernel.UdpIpSend += data => OnTraffic(data, data.saddr, data.daddr, data.dport, data.size, false, InvestigationProtocol.Udp);
-        source.Kernel.UdpIpSendIPV6 += data => OnTraffic(data, data.saddr, data.daddr, data.dport, data.size, false, InvestigationProtocol.Udp);
+        source.Kernel.TcpIpSend += data => OnTraffic(data, data.saddr, data.sport, data.daddr, data.dport, data.size, false, InvestigationProtocol.Tcp);
+        source.Kernel.TcpIpSendIPV6 += data => OnTraffic(data, data.saddr, data.sport, data.daddr, data.dport, data.size, false, InvestigationProtocol.Tcp);
+        source.Kernel.TcpIpRecv += data => OnTraffic(data, data.saddr, data.sport, data.daddr, data.dport, data.size, true, InvestigationProtocol.Tcp);
+        source.Kernel.TcpIpRecvIPV6 += data => OnTraffic(data, data.saddr, data.sport, data.daddr, data.dport, data.size, true, InvestigationProtocol.Tcp);
+        source.Kernel.UdpIpSend += data => OnTraffic(data, data.saddr, data.sport, data.daddr, data.dport, data.size, false, InvestigationProtocol.Udp);
+        source.Kernel.UdpIpSendIPV6 += data => OnTraffic(data, data.saddr, data.sport, data.daddr, data.dport, data.size, false, InvestigationProtocol.Udp);
 
-        void OnTraffic(TraceEvent data, IPAddress local, IPAddress remote, int port, long bytes,
+        void OnTraffic(TraceEvent data, IPAddress local, int localPort, IPAddress remote, int port, long bytes,
             bool receiving, InvestigationProtocol protocol) =>
-            Record(protocol, data.ProcessID, local, remote, port, bytes, receiving, data.TimeStamp, TrafficMonitorHelper.CaptureTimestamp(data));
+            Record(protocol, data.ProcessID, local, remote, port, bytes, receiving, data.TimeStamp,
+                TrafficMonitorHelper.CaptureTimestamp(data), localPort);
     }
 
     internal void ProcessChanged(int pid, long timestamp, DateTimeOffset time, bool started)
@@ -86,15 +81,25 @@ internal sealed class InvestigationCapture
     }
 
     internal void Record(InvestigationProtocol protocol, int pid, IPAddress local, IPAddress remote, int port,
-        long bytes, bool receiving, DateTimeOffset time, long timestamp)
+        long bytes, bool receiving, DateTimeOffset time, long timestamp, int localPort = 0)
     {
-        if (!localAddresses.Contains(Normalize(local)) || port is < 1 or > 65535 || bytes < 0
+        local = Normalize(local);
+        if (!localAddresses.Contains(local) || port is < 1 or > 65535 || bytes < 0
             || receiving && protocol == InvestigationProtocol.Udp) return;
         remote = Normalize(remote);
         if (remote.Equals(IPAddress.Any) || remote.Equals(IPAddress.IPv6Any)) return;
         pid = Math.Max(pid, 0);
         lock (gate)
         {
+            // This batch feeds the live table independently of the investigation report and its reset.
+            if (pid > 0 && localPort is > 0 and <= 65535 && bytes > 0 && timestamp > 0)
+            {
+                var tcp = protocol == InvestigationProtocol.Tcp;
+                var socket = new SocketActivityKey(local, localPort, tcp ? remote : null, tcp ? port : 0, pid);
+                if (socketActivity.TryGetValue(socket, out var previous)) socketActivity[socket] = Math.Max(previous, timestamp);
+                else if (socketActivity.Count < TrafficWireProtocol.SocketActivityBatchSize) socketActivity.Add(socket, timestamp);
+                else socketActivityIncomplete = true;
+            }
             if (timestamp < logCutoff) return;
             var identity = IdentityFor(pid, timestamp, time);
             var process = new InvestigationProcess(pid, identity?.Started ?? 0);
@@ -115,6 +120,19 @@ internal sealed class InvestigationCapture
             if (time < entry.FirstSeen) entry.FirstSeen = time;
             if (time > entry.LastSeen) entry.LastSeen = time;
             dirty.Add(entry);
+        }
+    }
+
+    internal SocketActivity[] TakeSocketActivity(out bool incomplete)
+    {
+        lock (gate)
+        {
+            incomplete = socketActivityIncomplete;
+            var batch = socketActivity.Select(pair => new SocketActivity(pair.Key.LocalAddress.ToString(), pair.Key.LocalPort,
+                pair.Key.RemoteAddress?.ToString(), pair.Key.RemotePort, pair.Key.Pid, pair.Value)).ToArray();
+            socketActivity.Clear();
+            socketActivityIncomplete = false;
+            return batch;
         }
     }
 

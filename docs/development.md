@@ -55,8 +55,8 @@ dotnet run --project tests/SaruMon.Tests/SaruMon.Tests.csproj --configuration Re
 | `artifacts/publish/win-x64/SaruMon.exe` | 配布用の単一 EXE |
 | `artifacts/SaruMon-win-x64.zip` | ポータブル版・アプリ内更新用 |
 | `artifacts/SaruMon-win-x64.zip.sha256` | アプリ内更新で照合するハッシュ |
-| `artifacts/SaruMon-0.1.29-Setup-x64.exe` | v0.1.29 インストーラー |
-| `artifacts/SaruMon-0.1.29-SHA256SUMS.txt` | v0.1.29 インストーラーの SHA-256 |
+| `artifacts/SaruMon-0.1.30-Setup-x64.exe` | v0.1.30 インストーラー |
+| `artifacts/SaruMon-0.1.30-SHA256SUMS.txt` | v0.1.30 インストーラーの SHA-256 |
 
 ビルド成果物は Git に追加しません。公開手順は [releasing.md](releasing.md) を参照してください。
 
@@ -67,7 +67,7 @@ dotnet run --project tests/SaruMon.Tests/SaruMon.Tests.csproj --configuration Re
 「Windows ログイン時に起動」コンポーネントは既定で選択され、現在のユーザーのログイン時にインストール先の `SaruMon.exe --tray` を実行するよう登録します。対話形式ではチェックを外せます。サイレントインストールで登録を無効にする場合は `/NoStartup` を指定します。
 
 ```powershell
-Start-Process -FilePath '.\artifacts\SaruMon-0.1.29-Setup-x64.exe' -ArgumentList '/S', '/NoStartup' -WindowStyle Hidden -Wait
+Start-Process -FilePath '.\artifacts\SaruMon-0.1.30-Setup-x64.exe' -ArgumentList '/S', '/NoStartup' -WindowStyle Hidden -Wait
 ```
 
 ZIP 版はアプリ内で自動起動を有効にします。インストーラーの自動起動登録は、Windows の通知領域でアイコンを常時表示する設定を変更しません。表示位置は起動後に利用者が調整します。
@@ -101,6 +101,8 @@ ZIP 版はアプリ内で自動起動を有効にします。インストーラ�
 「調査」の逆引きがオンのとき、Markdownプレビューはレポート対象の宛先を、全件CSVはスナップショット内の全宛先を逆引きして出力に含めます。キャッシュを参照し、未確認のIPは最大4件ずつ問い合わせます。レポートの保存内容はプレビューに表示した時点の名前を使います。プレビューを閉じるか、CSVの「保存をキャンセル」を押すと問い合わせを中止できます。
 
 「通信量」のリセットは回線カウンターの基準値、グラフ、左右の表を初期化します。リセット前に開始した取得結果を破棄し、TCP と UDP それぞれの最初の取得成功時に存在する行を基準にします。その後は、新しい行と状態が変わった TCP 接続を表示します。
+
+同じ回線を「調査」で記録中は、既存の ETW セッションが観測した送受信も照合します。TCP は両端の IP・ポートと PID、UDP 送信はローカル IP・ポートと PID を使います。リセット時とイベント時の QPC 値を比較し、その後に通信した行を表示します。補助プロセスは約1秒ごとに最大1,024件、画面側は直近2,048件の観測時刻を保持します。上限やイベント欠落があれば「一部未観測」と表示します。
 
 「タスク」のリセットはプロセスごとのCPU計測の基準値を初期化します。「調査」のリセットは、既存の補助プロセスに集計の初期化を要求します。補助プロセスはETWイベントの時刻でリセット前の通信を除外し、集計を続けます。画面側では旧リビジョンの集計と分割データを破棄し、新しいリビジョンの最初の集計で完了を確認します。
 

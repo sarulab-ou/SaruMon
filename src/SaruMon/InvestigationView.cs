@@ -129,6 +129,9 @@ internal sealed class InvestigationView : UserControl
 
     internal event EventHandler? ReverseDnsChanged;
 
+    internal SocketActivitySnapshot? ReadSocketActivity(long cutoff) =>
+        SameInterface(recordedInterface, selectedInterface) ? client.ReadSocketActivity(cutoff) : null;
+
     private static IEnumerable<ProcessTarget> GetProcessTargets(object value)
     {
         IReadOnlyList<InvestigationRow> rows = value switch

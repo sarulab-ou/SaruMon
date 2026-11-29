@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using SaruMon.Core;
 using SaruMon.Monitoring;
 using static SaruMon.DashboardStyle;
@@ -30,6 +31,8 @@ internal sealed class TrafficOverview : UserControl
     private IPAddress[] addresses = [];
     private LiveSnapshot? snapshot;
     private (ConnectionBaseline Tcp, ConnectionBaseline Udp)? resetBaseline;
+    private long resetTimestamp;
+    private bool activityIncomplete;
     private bool byDestination;
     private bool updating;
     private bool reading;
@@ -129,6 +132,8 @@ internal sealed class TrafficOverview : UserControl
 
     internal event EventHandler? ReverseDnsChanged;
     internal event EventHandler? ResetRequested;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    internal Func<long, SocketActivitySnapshot?>? ReadSocketActivity { get; set; }
 
     internal void SetSample(TrafficSample? sample, bool addGraphSample)
     {
@@ -172,6 +177,7 @@ internal sealed class TrafficOverview : UserControl
         dns.Cancel();
         snapshot = null;
         resetBaseline = null;
+        activityIncomplete = false;
         RenderConnections();
         if (Visible && IsHandleCreated && next.Length > 0)
         {
@@ -183,10 +189,12 @@ internal sealed class TrafficOverview : UserControl
 
     private void ResetConnections()
     {
+        resetTimestamp = Stopwatch.GetTimestamp();
         revision++;
         dns.Cancel();
         snapshot = null;
         resetBaseline = (new ConnectionBaseline(), new ConnectionBaseline());
+        activityIncomplete = false;
         RenderConnections();
         _ = RefreshConnectionsAsync();
     }
@@ -214,10 +222,30 @@ internal sealed class TrafficOverview : UserControl
     private LiveSnapshot ApplyBaseline(LiveSnapshot current)
     {
         if (resetBaseline is not { } baseline) return current;
-        var tcp = current.TcpCount.HasValue ? baseline.Tcp.Filter(current.Rows.Where(row => !row.IsUdp)) : [];
-        var udp = current.UdpCount.HasValue ? baseline.Udp.Filter(current.Rows.Where(row => row.IsUdp)) : [];
+        var activity = ReadSocketActivity?.Invoke(resetTimestamp);
+        activityIncomplete |= activity?.Incomplete == true;
+        var tcp = current.TcpCount.HasValue ? baseline.Tcp.Filter(current.Rows.Where(row => !row.IsUdp), activity?.Keys) : [];
+        var udpRows = current.Rows.Where(row => row.IsUdp).ToArray();
+        var udp = current.UdpCount.HasValue ? baseline.Udp.Filter(udpRows, MatchUdpActivity(udpRows, activity?.Keys)) : [];
         return new LiveSnapshot([..tcp, ..udp], current.TcpCount.HasValue ? tcp.Length : null,
             current.UdpCount.HasValue ? udp.Length : null);
+    }
+
+    private static HashSet<SocketActivityKey>? MatchUdpActivity(LiveSocket[] rows, HashSet<SocketActivityKey>? observed)
+    {
+        if (observed is not { Count: > 0 } || rows.Length == 0) return null;
+        var bindings = rows.CountBy(row => row.ActivityKey).ToDictionary();
+        var matched = new HashSet<SocketActivityKey>();
+        foreach (var key in observed)
+        {
+            if (key.RemoteAddress is not null) continue;
+            var any = key.LocalAddress.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any;
+            var wildcard = key with { LocalAddress = any };
+            // A datagram does not identify which socket sent it when local bindings overlap.
+            if (bindings.GetValueOrDefault(key) + bindings.GetValueOrDefault(wildcard) == 1)
+                matched.Add(bindings.ContainsKey(key) ? key : wildcard);
+        }
+        return matched;
     }
 
     private LiveSnapshot ReadConnections(IPAddress[] selected)
@@ -267,6 +295,7 @@ internal sealed class TrafficOverview : UserControl
             ? (resetBaseline.HasValue ? "リセット後 · " : "") + $"TCP 接続 {CountLabel(current.TcpCount)}"
                 + (byDestination ? "" : $" · UDP ローカル {CountLabel(current.UdpCount)}")
             : addresses.Length == 0 ? "接続を表示できる回線がありません" : "接続とポートを取得中…";
+        if (activityIncomplete) listTitle.Text += " · 一部未観測";
         updating = true;
         try
         {
@@ -369,7 +398,9 @@ internal sealed class TrafficOverview : UserControl
     {
         if (details.Selected is not { Value: LiveSocket[] rows, Cells: var cells })
         {
-            endpoint.Text = "UDP の一覧はアプリ別で確認できます。";
+            endpoint.Text = resetBaseline.HasValue
+                ? "「調査」で記録中は、送受信した TCP 接続と送信した UDP ポートも表示します。"
+                : "UDP の一覧はアプリ別で確認できます。";
             return;
         }
 
@@ -411,7 +442,7 @@ internal sealed class TrafficOverview : UserControl
     {
         private Dictionary<SocketKey, int>? hidden;
 
-        internal LiveSocket[] Filter(IEnumerable<LiveSocket> observed)
+        internal LiveSocket[] Filter(IEnumerable<LiveSocket> observed, HashSet<SocketActivityKey>? active)
         {
             var remaining = new Dictionary<SocketKey, int>();
             var visible = new List<LiveSocket>();
@@ -420,7 +451,7 @@ internal sealed class TrafficOverview : UserControl
                 var key = new SocketKey(row.LocalAddress, row.LocalPort, row.Remote, row.TcpState, row.Owner.Identity);
                 var hiddenCount = hidden is null ? int.MaxValue : hidden.GetValueOrDefault(key);
                 var retained = remaining.GetValueOrDefault(key);
-                if (retained < hiddenCount) remaining[key] = retained + 1;
+                if (retained < hiddenCount && active?.Contains(row.ActivityKey) != true) remaining[key] = retained + 1;
                 else visible.Add(row);
             }
             hidden = remaining;
@@ -435,6 +466,8 @@ internal sealed class TrafficOverview : UserControl
     {
         internal bool IsUdp => Remote is null;
         internal int? ProcessId => Owner.Identity.Pid > 0 ? Owner.Identity.Pid : null;
+        internal SocketActivityKey ActivityKey => new(SocketActivityKey.Normalize(LocalAddress), LocalPort,
+            Remote is null ? null : SocketActivityKey.Normalize(Remote.Address), Remote?.Port ?? 0, Owner.Identity.Pid);
         internal string Application => Owner.Name;
         internal string PidLabel => ProcessId?.ToString() ?? "—";
         internal int Port => Remote?.Port ?? LocalPort;

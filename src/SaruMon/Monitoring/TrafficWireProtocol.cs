@@ -13,7 +13,8 @@ internal sealed record TrafficMessage(string Type, string? Nonce = null, string[
     UdpFlowInfo[]? UdpFlows = null, TcpPeerInfo[]? TcpPeers = null, string? Error = null,
     long Revision = 0, long DroppedEvents = 0, bool CaptureLoss = false, bool Final = false,
     MonitoringMode? Mode = null, TcpTrafficReading? TcpTraffic = null,
-    InvestigationRow[]? InvestigationRows = null, DateTimeOffset SampledAt = default, int Chunk = 0, bool More = false);
+    InvestigationRow[]? InvestigationRows = null, DateTimeOffset SampledAt = default, int Chunk = 0, bool More = false,
+    SocketActivity[]? SocketActivity = null, bool SocketActivityIncomplete = false);
 
 internal sealed record TcpTrafficReading(long ReceivedBytes, long SentBytes, long SampledAtTicks, bool Incomplete);
 internal sealed record TcpTrafficSnapshot(long Revision, TcpTrafficReading Reading);
@@ -69,6 +70,7 @@ internal static class TrafficWireProtocol
     internal const int MaxAddresses = 128;
     internal const int MaxEntries = 2048;
     internal const int InvestigationChunkSize = 96;
+    internal const int SocketActivityBatchSize = 1024;
     internal const int MaxLineChars = 1024 * 1024;
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -130,9 +132,20 @@ internal static class TrafficWireProtocol
                     throw new InvalidDataException("調査の集計行が不正です。");
                 ParseAddress(row.Key.Address);
             }
+            if (message.Chunk != 0 && (message.SocketActivity is not null || message.SocketActivityIncomplete)
+                || message.SocketActivity is { Length: > SocketActivityBatchSize })
+                throw new InvalidDataException("接続ごとの通信観測データが不正です。");
+            foreach (var activity in message.SocketActivity ?? [])
+            {
+                if (activity is null || activity.Pid <= 0 || activity.Timestamp <= 0 || activity.LocalPort is < 1 or > 65535
+                    || (activity.RemoteAddress is null ? activity.RemotePort != 0 : activity.RemotePort is < 1 or > 65535))
+                    throw new InvalidDataException("通信を観測した接続が不正です。");
+                _ = activity.ParseKey();
+            }
             return;
         }
-        if (message.InvestigationRows is not null || message.Chunk != 0 || message.More || message.SampledAt != default)
+        if (message.InvestigationRows is not null || message.Chunk != 0 || message.More || message.SampledAt != default
+            || message.SocketActivity is not null || message.SocketActivityIncomplete)
             throw new InvalidDataException("調査モード以外の通信データが不正です。");
         if (expectedMode == MonitoringMode.Tcp)
         {
