@@ -40,14 +40,21 @@ internal static class InvestigationReport
     internal static long Sum(IEnumerable<InvestigationRow> rows, Func<InvestigationRow, long> select) =>
         rows.Aggregate(0L, (total, row) => InvestigationCapture.Add(total, select(row)));
 
-    internal static string Markdown(InvestigationRecord record, InvestigationGroup? application, string? startup)
-    {
-        var rows = application?.Rows ?? record.Rows;
-        var destinations = Destinations(rows);
-        var ranked = destinations.OrderByDescending(item => item.Sent).ThenBy(item => item.Key).Take(25)
+    private static InvestigationGroup[] RankDestinations(InvestigationGroup[] destinations) =>
+        destinations.OrderByDescending(item => item.Sent).ThenBy(item => item.Key).Take(25)
             .Concat(destinations.Where(item => item.IncludesTcp).OrderByDescending(item => item.Received).ThenBy(item => item.Key).Take(25))
             .Concat(destinations.OrderByDescending(item => item.LastSeen).ThenBy(item => item.Key).Take(25))
             .DistinctBy(item => item.Key).ToArray();
+
+    internal static IEnumerable<string> ReportAddresses(InvestigationRecord record, InvestigationGroup? application) =>
+        RankDestinations(Destinations(application?.Rows ?? record.Rows)).Select(group => group.Key);
+
+    internal static string Markdown(InvestigationRecord record, InvestigationGroup? application, string? startup,
+        IReadOnlyDictionary<string, string>? names = null)
+    {
+        var rows = application?.Rows ?? record.Rows;
+        var destinations = Destinations(rows);
+        var ranked = RankDestinations(destinations);
         var report = new StringBuilder();
         var bytes = 0;
         var destinationsWritten = 0;
@@ -60,22 +67,24 @@ internal static class InvestigationReport
             + $"- 記録状態: {(record.Incomplete ? "部分記録" : "観測範囲内で集計")} / 未記録イベント（判明分）: {Number(record.DroppedEvents)}\n\n");
         if (startup is not null)
             Append($"## 自動起動（保存時点の Run / RunOnce）\n\n{Cell(startup, 1024)}\n\n");
-        Append("## 宛先別\n\n| 宛先IP | 上り B | 下り B (TCP) | アプリ数 | 最終観測 |\n|---|---:|---:|---:|---|\n");
+        var hostHeader = names is null ? "" : " 逆引きホスト名 |";
+        var hostSeparator = names is null ? "" : "---|";
+        Append($"## 宛先別\n\n| 宛先IP |{hostHeader} 上り B | 下り B (TCP) | アプリ数 | 最終観測 |\n|---|{hostSeparator}---:|---:|---:|---|\n");
         foreach (var group in ranked)
         {
-            if (!Append($"| {Cell(group.Key)} | {Number(group.Sent)} | {(group.IncludesTcp ? Number(group.Received) : "—")} | "
+            if (!Append($"| {Cell(group.Key)} |{HostColumn(group.Key)} {Number(group.Sent)} | {(group.IncludesTcp ? Number(group.Received) : "—")} | "
                 + $"{group.Rows.Select(ApplicationKey).Distinct(StringComparer.OrdinalIgnoreCase).Count()} | {Time(group.LastSeen)} |\n"))
                 break;
             destinationsWritten++;
         }
-        Append("\n## 主な内訳\n\n| 宛先IP | プロトコル | ポート | PID | 実行ファイル | 上り B | 下り B (TCP) | イベント数 | 初回 | 最終 |\n|---|---|---:|---:|---|---:|---:|---:|---|---|\n");
+        Append($"\n## 主な内訳\n\n| 宛先IP |{hostHeader} プロトコル | ポート | PID | 実行ファイル | 上り B | 下り B (TCP) | イベント数 | 初回 | 最終 |\n|---|{hostSeparator}---|---:|---:|---|---:|---:|---:|---|---|\n");
         // Give each included destination one detail before adding further flows.
         var groups = ranked.Take(destinationsWritten).Select(group => group.Rows
             .OrderByDescending(row => InvestigationCapture.Add(row.Sent, row.Received)).ThenByDescending(row => row.LastSeen)
             .ThenBy(row => row.Key.Port).ThenBy(row => row.Key.Protocol).ThenBy(row => row.Key.Process.Pid).ToArray()).ToArray();
         foreach (var row in groups.Select(group => group[0]).Concat(groups.SelectMany(group => group.Skip(1))))
         {
-            if (!Append($"| {Cell(row.Key.Address)} | {Protocol(row.Key.Protocol)} | {row.Key.Port} | {Pid(row)} | "
+            if (!Append($"| {Cell(row.Key.Address)} |{HostColumn(row.Key.Address)} {Protocol(row.Key.Protocol)} | {row.Key.Port} | {Pid(row)} | "
                 + $"{Cell(row.Path ?? "発生元未確認", InvestigationCapture.MaxPathLength)} | {Number(row.Sent)} | "
                 + $"{(row.Key.Protocol == InvestigationProtocol.Tcp ? Number(row.Received) : "—")} | {Number(row.Events)} | "
                 + $"{Time(row.FirstSeen)} | {Time(row.LastSeen)} |\n", reserve: 512))
@@ -84,6 +93,8 @@ internal static class InvestigationReport
         }
         Append($"\n省略した宛先: {destinations.Length - destinationsWritten} 件。省略した内訳: {rows.Count - detailsWritten} 行。\n");
         return report.ToString();
+
+        string HostColumn(string address) => names is null ? "" : $" {HostCell(HostName(names, address))} |";
 
         bool Append(string line, int reserve = 0)
         {
@@ -97,22 +108,24 @@ internal static class InvestigationReport
 
     internal static void SaveMarkdown(string path, string report) => ConnectionLogExporter.WriteAtomically(path, writer => writer.Write(report), Utf8);
 
-    internal static void SaveCsv(string path, InvestigationRecord record) =>
+    internal static void SaveCsv(string path, InvestigationRecord record, IReadOnlyDictionary<string, string>? names = null) =>
         ConnectionLogExporter.WriteAtomically(path, writer =>
         {
-            Write("インタフェース", "観測開始", "観測終了", "記録状態", "未記録イベント（判明分）",
-                "アプリ", "PID", "プロセス起動UTC", "実行ファイル", "宛先IP", "ポート", "プロトコル",
-                "上りバイト", "下りバイト（TCP）", "イベント数", "初回観測", "最終観測");
+            Write(["インタフェース", "観測開始", "観測終了", "記録状態", "未記録イベント（判明分）",
+                "アプリ", "PID", "プロセス起動UTC", "実行ファイル", "宛先IP", .. HostColumn("逆引きホスト名"), "ポート", "プロトコル",
+                "上りバイト", "下りバイト（TCP）", "イベント数", "初回観測", "最終観測"]);
             var metadata = new[] { record.Interface, Time(record.Started), Time(record.Ended), record.Incomplete ? "部分記録" : "観測範囲内で集計", Number(record.DroppedEvents) };
             foreach (var row in record.Rows.OrderByDescending(row => row.LastSeen))
             {
                 Write([.. metadata, ApplicationLabel(row), Pid(row), row.Key.Process.StartedUtcTicks == 0 ? "" :
                     Time(new DateTimeOffset(row.Key.Process.StartedUtcTicks, TimeSpan.Zero)), row.Path ?? "", row.Key.Address,
+                    .. HostColumn(HostName(names, row.Key.Address)),
                     Number(row.Key.Port), Protocol(row.Key.Protocol), Number(row.Sent),
                     row.Key.Protocol == InvestigationProtocol.Tcp ? Number(row.Received) : "", Number(row.Events), Time(row.FirstSeen), Time(row.LastSeen)]);
             }
 
             void Write(params string[] fields) => writer.WriteLine(string.Join(",", fields.Select(ConnectionLogExporter.Escape)));
+            string[] HostColumn(string text) => names is null ? [] : [text];
         }, new UTF8Encoding(true));
 
     internal static string StartupMatches(string? path)
@@ -172,6 +185,12 @@ internal static class InvestigationReport
     internal static string Pid(InvestigationRow row) => row.Key.Process.Pid > 0 ? Number(row.Key.Process.Pid) : "—";
     private static string Number(long number) => number.ToString(CultureInfo.InvariantCulture);
     private static string Time(DateTimeOffset time) => time.ToString("O", CultureInfo.InvariantCulture);
+    private static string HostName(IReadOnlyDictionary<string, string>? names, string address) =>
+        names is not null && names.TryGetValue(address, out var name) ? name : "";
+
+    private static string HostCell(string name) => Cell(name, 253)
+        .Replace("\\", "&#92;").Replace("[", "&#91;").Replace("]", "&#93;").Replace("*", "&#42;")
+        .Replace("_", "&#95;").Replace("~", "&#126;");
 
     private static string Cell(string text, int limit = 80)
     {

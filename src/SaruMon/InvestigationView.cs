@@ -31,10 +31,12 @@ internal sealed class InvestigationView : UserControl
     private TrafficInterface? recordedInterface;
     private InvestigationRecord? recording;
     private InvestigationSnapshot? lastSnapshot;
+    private CancellationTokenSource? csvLookup;
     private string? expandedAddress;
     private bool busy;
     private bool ending;
     private bool updatingTables;
+    private bool savingCsv;
     private int grouping;
     private int order;
     private string? notice;
@@ -298,11 +300,14 @@ internal sealed class InvestigationView : UserControl
         start.Enabled = !busy && !client.IsRunning && selectedInterface is { IsUp: true, Addresses.Count: > 0 };
         stop.Enabled = !busy && (client.IsRunning || client.Error?.Contains("停止を再試行", StringComparison.Ordinal) == true);
         reset.Enabled = !busy && data is not null;
-        save.Enabled = csv.Enabled = data is not null && !busy;
+        save.Enabled = data is not null && !busy && !savingCsv;
+        csv.Text = csvLookup is null ? "全件CSV…" : "保存をキャンセル";
+        csv.Enabled = csvLookup is { IsCancellationRequested: false } || save.Enabled;
         var phase = client.IsRunning ? "記録中" : data is null ? "未記録" : "停止";
         var label = data is null ? phase + " · 回線を選んで記録を開始" :
             $"{phase} · {data.Interface} · {data.Rows.Count:N0} 行 · 発生元未確認 {data.Rows.Count(row => row.Path is null):N0} 行";
         if (data?.Incomplete == true) label += $" · 部分記録（未記録イベント {data.DroppedEvents:N0}）";
+        if (csvLookup is not null) label += " · CSV保存用のホスト名を確認中…";
         status.Text = notice is not null ? label + " · " + notice : label;
         status.ForeColor = data?.Incomplete == true || notice is not null ? Warning : Muted;
     }
@@ -439,6 +444,7 @@ internal sealed class InvestigationView : UserControl
     private void ShowReport()
     {
         if (recording is not { } data) return;
+        var reverse = reverseDns.Checked;
         var application = grouping == 0 ? primary.Selected?.Value as InvestigationGroup : null;
         using var preview = new Form { Text = "調査レポートのプレビュー", ClientSize = new Size(830, 530),
             MinimumSize = new Size(540, 340), StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = true };
@@ -454,6 +460,9 @@ internal sealed class InvestigationView : UserControl
         top.BackColor = Surface;
         preview.Controls.Add(text);
         preview.Controls.Add(top);
+        using var closing = new CancellationTokenSource();
+        var token = closing.Token;
+        preview.FormClosed += (_, _) => closing.Cancel();
         bool rendering = false;
         string? previewMarkdown = null;
         async Task RenderAsync()
@@ -462,18 +471,21 @@ internal sealed class InvestigationView : UserControl
             scope.Enabled = render.Enabled = accept.Enabled = false;
             previewMarkdown = null;
             var selected = scope.SelectedIndex == 1 ? application : null;
-            text.Text = "作成中…";
+            text.Text = reverse ? "逆引きホスト名を確認中…" : "作成中…";
             try
             {
+                var names = reverse ? await dns.ResolveForExportAsync(InvestigationReport.ReportAddresses(data, selected), token) : null;
+                token.ThrowIfCancellationRequested();
                 var markdown = await Task.Run(() => InvestigationReport.Markdown(data, selected, selected is null ? null :
-                    InvestigationReport.StartupMatches(selected.Rows[0].Path)));
-                if (!preview.IsDisposed)
+                    InvestigationReport.StartupMatches(selected.Rows[0].Path), names), token);
+                if (!token.IsCancellationRequested && !preview.IsDisposed)
                 {
                     previewMarkdown = markdown;
                     text.Text = markdown.ReplaceLineEndings("\r\n");
                     accept.Enabled = true;
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
                 if (!preview.IsDisposed) text.Text = ex.Message;
@@ -490,24 +502,54 @@ internal sealed class InvestigationView : UserControl
         accept.Click += async (_, _) =>
         {
             if (previewMarkdown is { } output)
-                await SaveFileAsync(preview, "Markdown (*.md)|*.md", "md", path => InvestigationReport.SaveMarkdown(path, output));
+                await SaveFileAsync(preview, "Markdown (*.md)|*.md", "md",
+                    path => Task.Run(() => InvestigationReport.SaveMarkdown(path, output)));
         };
         preview.ShowDialog(FindForm());
     }
 
     private async Task SaveCsvAsync()
     {
-        if (recording is { } data)
-            await SaveFileAsync(this, "CSV (*.csv)|*.csv", "csv", path => InvestigationReport.SaveCsv(path, data));
+        if (csvLookup is { } pending)
+        {
+            pending.Cancel();
+            RenderStatus();
+            return;
+        }
+        if (savingCsv || recording is not { } data) return;
+        var reverse = reverseDns.Checked;
+        await SaveFileAsync(this, "CSV (*.csv)|*.csv", "csv", async path =>
+        {
+            using var lookup = new CancellationTokenSource();
+            savingCsv = true;
+            csvLookup = reverse ? lookup : null;
+            RenderStatus();
+            try
+            {
+                var names = reverse ? await dns.ResolveForExportAsync(data.Rows.Select(row => row.Key.Address), lookup.Token) : null;
+                lookup.Token.ThrowIfCancellationRequested();
+                if (ending) return;
+                csvLookup = null;
+                RenderStatus();
+                await Task.Run(() => InvestigationReport.SaveCsv(path, data, names));
+            }
+            catch (OperationCanceledException) when (lookup.IsCancellationRequested) { }
+            finally
+            {
+                csvLookup = null;
+                savingCsv = false;
+                if (!ending) RenderStatus();
+            }
+        });
     }
 
-    private static async Task SaveFileAsync(IWin32Window owner, string filter, string extension, Action<string> write)
+    private static async Task SaveFileAsync(IWin32Window owner, string filter, string extension, Func<string, Task> write)
     {
         using var dialog = new SaveFileDialog { Filter = filter, DefaultExt = extension, AddExtension = true,
             FileName = $"SaruMon-調査-{DateTime.Now:yyyyMMdd-HHmmss}.{extension}" };
         if (dialog.ShowDialog(owner) != DialogResult.OK) return;
         var path = dialog.FileName;
-        try { await Task.Run(() => write(path)); }
+        try { await write(path); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             MessageBox.Show(owner, ex.Message, "保存できませんでした", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -517,6 +559,7 @@ internal sealed class InvestigationView : UserControl
     internal async Task ShutdownAsync()
     {
         ending = true;
+        csvLookup?.Cancel();
         dns.Cancel();
         timer.Stop();
         try { await client.DisposeAsync(); }
@@ -538,6 +581,7 @@ internal sealed class InvestigationView : UserControl
     {
         if (disposing)
         {
+            csvLookup?.Cancel();
             dns.Cancel();
             timer.Dispose();
             if (!ending) _ = ShutdownAfterDisposeAsync();

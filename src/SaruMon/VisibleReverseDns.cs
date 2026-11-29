@@ -8,14 +8,16 @@ namespace SaruMon;
 internal sealed class VisibleReverseDns(
     Func<bool> canResolve, Func<IEnumerable<IPAddress>> visibleAddresses, Action redraw, ReverseDnsResolver? resolver = null)
 {
+    private const int BatchSize = 4;
     private readonly ReverseDnsResolver cache = resolver ?? new ReverseDnsResolver();
     private CancellationTokenSource? active;
+    private int exportsInProgress;
 
     internal string? CachedName(IPAddress ip) => cache.TryGetCached(ip, out var name) ? name : null;
 
     internal void Start()
     {
-        if (active is not null || !canResolve()) return;
+        if (exportsInProgress > 0 || active is not null || !canResolve()) return;
         var addresses = PendingAddresses();
         if (addresses.Length == 0) return;
 
@@ -29,8 +31,43 @@ internal sealed class VisibleReverseDns(
         active = null;
     }
 
+    internal async Task<IReadOnlyDictionary<string, string>> ResolveForExportAsync(
+        IEnumerable<string> addresses, CancellationToken cancellationToken)
+    {
+        exportsInProgress++;
+        Cancel();
+        try
+        {
+            // Keep results for the whole export even if the on-screen cache evicts them.
+            var names = new Dictionary<string, string>(StringComparer.Ordinal);
+            var missing = new List<(string Address, IPAddress Ip)>();
+            foreach (var address in addresses.Distinct(StringComparer.Ordinal))
+            {
+                if (!IPAddress.TryParse(address, out var ip)) continue;
+                if (!cache.TryGetCached(ip, out var name)) missing.Add((address, ip));
+                else if (name is not null) names.Add(address, name);
+            }
+
+            foreach (var batch in missing.Chunk(BatchSize))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var resolved = await Task.WhenAll(batch.Select(async item => (item.Address,
+                    Name: await cache.ResolveAsync(item.Ip, cancellationToken))));
+                foreach (var item in resolved)
+                    if (item.Name is { } name) names.Add(item.Address, name);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            return names;
+        }
+        finally
+        {
+            exportsInProgress--;
+            Start();
+        }
+    }
+
     private IPAddress[] PendingAddresses() =>
-        visibleAddresses().Distinct().Where(ip => !cache.TryGetCached(ip, out _)).Take(4).ToArray();
+        visibleAddresses().Distinct().Where(ip => !cache.TryGetCached(ip, out _)).Take(BatchSize).ToArray();
 
     private async Task ResolveAsync(IPAddress[] pending, CancellationTokenSource cancellation)
     {

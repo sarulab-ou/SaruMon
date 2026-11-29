@@ -70,10 +70,11 @@ internal static class InvestigationTests
         StopsAddingKeysAtCapacity();
         HandlesPidReuseAndLateEvents();
         SavesBoundedReportsAndAggregateCsv();
+        SavesExportHostNames();
         ValidatesWireRowsAndStartupMatches();
         RetainsCumulativeRowsAcrossBatchesAndStop();
         ResetsCaptureAndRejectsBufferedEvents();
-        return 7;
+        return 8;
     }
 
     private static void CombinesTcpAndUdpByAddress()
@@ -150,6 +151,11 @@ internal static class InvestigationTests
         Assert(Encoding.UTF8.GetByteCount(report) <= InvestigationReport.MaxMarkdownBytes && report.Contains("省略した内訳:")
             && !report.Contains("省略した内訳: 0 行") && report.Contains("1800 B") && report.Contains("360 B")
             && report.Contains(longPath) && report.Contains("部分記録"), "The byte-limited report must preserve totals, paths and omission metadata.");
+        var withHostNames = InvestigationReport.Markdown(record, null, null,
+            new Dictionary<string, string> { ["198.51.100.24"] = "many-flows.example" });
+        Assert(Encoding.UTF8.GetByteCount(withHostNames) <= InvestigationReport.MaxMarkdownBytes
+            && withHostNames.Contains("many-flows.example") && withHostNames.Contains("省略した内訳:"),
+            "Adding hostnames must still reserve the omission summary within the report's byte cap.");
         var app = new InvestigationGroup("selected", "selected", [rows[0]]);
         var single = InvestigationReport.Markdown(record, app, "HKCU\\Run · Example");
         Assert(single.Contains("宛先 1 件、内訳 1 行") && single.Contains("HKCU\\Run") && !single.Contains("203.0.113."),
@@ -163,6 +169,89 @@ internal static class InvestigationTests
                 "The stopped record's CSV must retain all aggregate rows and their real fields.");
         }
         finally { File.Delete(path); }
+    }
+
+    private static void SavesExportHostNames()
+    {
+        const string shared = "198.51.100.24";
+        const string udpOnly = "2001:db8::24";
+        const string unresolved = "203.0.113.25";
+        var longHost = string.Join(".", Enumerable.Repeat(new string('a', 45), 4)) + ".example";
+        var calls = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        var resolver = new ReverseDnsResolver((ip, _) =>
+        {
+            var address = ip.ToString();
+            calls.AddOrUpdate(address, 1, (_, count) => count + 1);
+            return Task.FromResult(address switch { shared => "shared.example", udpOnly => longHost, _ => null });
+        }, capacity: 1);
+        _ = resolver.ResolveAsync(IPAddress.Parse(shared), CancellationToken.None).GetAwaiter().GetResult();
+        var reverseDns = new VisibleReverseDns(() => false, () => [], () => { }, resolver);
+        var rows = new[]
+        {
+            Row(shared, InvestigationProtocol.Tcp, 10), Row(shared, InvestigationProtocol.Udp, 10),
+            Row(udpOnly, InvestigationProtocol.Udp, 10), Row(unresolved, InvestigationProtocol.Tcp, 20)
+        };
+        var record = new InvestigationRecord("Wi-Fi", Started, Started.AddSeconds(10), rows, 0, false);
+        var names = reverseDns.ResolveForExportAsync(rows.Select(row => row.Key.Address), CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Assert(calls.Count == 3 && calls.Values.All(count => count == 1) && names.Count == 2 && names[shared] == "shared.example"
+            && names[udpOnly] == longHost, "All unique export destinations are looked up, and cached names survive cache eviction.");
+        using var stop = new CancellationTokenSource();
+        var lookupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new VisibleReverseDns(() => false, () => [], () => { }, new ReverseDnsResolver((_, _) =>
+        {
+            lookupStarted.SetResult();
+            return delayed.Task;
+        }));
+        var pending = Task.Run(() => waiting.ResolveForExportAsync([shared], stop.Token));
+        lookupStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        stop.Cancel();
+        try
+        {
+            _ = pending.GetAwaiter().GetResult();
+            throw new InvalidOperationException("Canceled export DNS work returned results.");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+
+        var app = InvestigationReport.Applications(rows).Single(group => group.Rows.Length == 3);
+        Assert(InvestigationReport.ReportAddresses(record, app).ToHashSet().SetEquals([shared, udpOnly]),
+            "A selected app report schedules only the IPs in its scope.");
+        var report = InvestigationReport.Markdown(record, null, null, names);
+        Assert(report.Split("| 宛先IP | 逆引きホスト名 |").Length == 3
+            && report.Contains($"| {shared} | shared.example | TCP |") && report.Contains($"| {shared} | shared.example | UDP |")
+            && report.Contains($"| {udpOnly} | {longHost} | UDP |") && report.Contains($"| {unresolved} |  | TCP |"),
+            "Both Markdown tables include IPs and complete resolved hostnames, with empty cells for missing names.");
+        var selected = InvestigationReport.Markdown(record, app, null, names);
+        Assert(!selected.Contains(unresolved) && selected.Contains(longHost)
+            && !InvestigationReport.Markdown(record, null, null).Contains("逆引きホスト名"),
+            "The report respects the selected app and preserves the format when reverse DNS is disabled.");
+        var untrusted = new Dictionary<string, string> { [shared] = "=example|[name](test)" };
+        Assert(InvestigationReport.Markdown(record, null, null, untrusted).Contains("=example&#124;&#91;name&#93;(test)"),
+            "Hostnames from DNS are literal data in Markdown cells.");
+
+        var path = Path.Combine(Path.GetTempPath(), $"SaruMon-hostnames-{Guid.NewGuid():N}.csv");
+        try
+        {
+            InvestigationReport.SaveCsv(path, record, names);
+            var lines = File.ReadAllLines(path);
+            Assert(lines.Length == 5 && lines[0].Contains("\"宛先IP\",\"逆引きホスト名\",\"ポート\"")
+                && lines.Skip(1).Count(line => line.Contains($"\"{shared}\",\"shared.example\"")) == 2
+                && lines.Any(line => line.Contains($"\"{udpOnly}\",\"{longHost}\""))
+                && lines.Any(line => line.Contains($"\"{unresolved}\",\"\",\"443\"")),
+                "CSV carries both fields on every flow row and leaves only the unknown hostname empty.");
+            InvestigationReport.SaveCsv(path, record, untrusted);
+            Assert(File.ReadAllText(path).Contains("\"'=example|[name](test)\""),
+                "Untrusted hostnames cannot be interpreted as spreadsheet formulas.");
+            InvestigationReport.SaveCsv(path, record);
+            Assert(File.ReadLines(path).First().Contains("\"宛先IP\",\"ポート\""),
+                "CSV without reverse DNS preserves the original columns.");
+        }
+        finally { File.Delete(path); }
+
+        static InvestigationRow Row(string address, InvestigationProtocol protocol, int pid) =>
+            new(new(new(pid, Started.UtcTicks), address, 443, protocol), $@"C:\Apps\App-{pid}.exe", 10,
+                protocol == InvestigationProtocol.Tcp ? 2 : 0, 1, Started, Started.AddSeconds(1));
     }
 
     private static void ValidatesWireRowsAndStartupMatches()
