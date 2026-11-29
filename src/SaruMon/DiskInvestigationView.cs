@@ -83,6 +83,7 @@ internal sealed class DiskInvestigationView : UserControl
         reset.Click += async (_, _) => await ResetAsync();
         csv.Click += async (_, _) => await SaveAsync();
         grid.Control.CurrentCellChanged += (_, _) => { if (!updating) RenderDetail(); };
+        ProcessContextMenu.Attach(grid, value => value is DiskTaskRow row ? [new ProcessTarget(row.Process, row.Name)] : []);
         timer.Tick += (_, _) => ReadSnapshot();
         VisibleChanged += async (_, _) =>
         {
