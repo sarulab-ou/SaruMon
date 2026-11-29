@@ -14,6 +14,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     private readonly SemaphoreSlim gate = new(1);
     private readonly object snapshotGate = new();
     private readonly MonitoringMode mode;
+    private readonly Func<ProcessStartInfo, Process?> launchHelper;
     private NamedPipeServerStream? pipe;
     private TrafficChannel? channel;
     private CancellationTokenSource? shutdown;
@@ -23,6 +24,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     private IReadOnlyList<TcpPeerInfo> tcpSnapshot = Array.Empty<TcpPeerInfo>();
     private TcpTrafficSnapshot? tcpTraffic;
     private InvestigationSnapshot? investigationSnapshot;
+    private DiskInvestigationSnapshot? diskSnapshot;
     private readonly SocketActivityIndex socketActivity = new();
     private string? error;
     private bool running;
@@ -33,10 +35,11 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     private long droppedEvents;
     private string? beforeStopFailure;
 
-    public TrafficMonitorClient(MonitoringMode mode)
+    public TrafficMonitorClient(MonitoringMode mode, Func<ProcessStartInfo, Process?>? launchHelper = null)
     {
         if (!TrafficWireProtocol.IsMode(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
         this.mode = mode;
+        this.launchHelper = launchHelper ?? Process.Start;
     }
 
     public bool IsRunning => Volatile.Read(ref running);
@@ -44,6 +47,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     public IReadOnlyList<TcpPeerInfo> TcpSnapshot => Volatile.Read(ref tcpSnapshot);
     public TcpTrafficSnapshot? TcpTraffic => Volatile.Read(ref tcpTraffic);
     public InvestigationSnapshot? InvestigationSnapshot => Volatile.Read(ref investigationSnapshot);
+    internal DiskInvestigationSnapshot? DiskSnapshot => Volatile.Read(ref diskSnapshot);
     public string? Error => Volatile.Read(ref error);
     public long DroppedEvents => Interlocked.Read(ref droppedEvents);
 
@@ -52,9 +56,21 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
         lock (snapshotGate) return IsRunning ? socketActivity.Since(cutoff) : null;
     }
 
-    public async Task StartAsync(IReadOnlyCollection<IPAddress> addresses, CancellationToken token)
+    public Task StartAsync(IReadOnlyCollection<IPAddress> addresses, CancellationToken token)
     {
+        if (mode == MonitoringMode.Disk) throw new InvalidOperationException("ディスク番号を指定してください。");
         var normalized = TrafficWireProtocol.ParseAddresses(addresses.Select(address => address.ToString()).ToArray());
+        return StartAsync(normalized.Select(address => address.ToString()).ToArray(), null, token);
+    }
+
+    internal Task StartDiskAsync(int diskNumber, CancellationToken token)
+    {
+        if (mode != MonitoringMode.Disk) throw new InvalidOperationException("監視対象の種類が一致しません。");
+        return StartAsync(null, TrafficWireProtocol.ParseDiskNumber(diskNumber), token);
+    }
+
+    private async Task StartAsync(string[]? addresses, int? diskNumber, CancellationToken token)
+    {
         await gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -82,7 +98,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
                 parent.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture), TrafficProcessSecurity.CurrentSid })
                 start.ArgumentList.Add(argument);
             // ShellExecute can wait for UAC. Keep the UI thread responsive while the user responds.
-            helper = await Task.Run(() => Process.Start(start), CancellationToken.None).ConfigureAwait(false)
+            helper = await Task.Run(() => launchHelper(start), CancellationToken.None).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("通信監視の補助プロセスを起動できませんでした。");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -93,8 +109,8 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
             if (hello?.Type != "hello" || hello.Nonce != nonce || hello.Mode != mode) throw new InvalidDataException("通信監視の認証に失敗しました。");
             long nextRevision;
             lock (snapshotGate) nextRevision = tcpTrafficRevision = ++revision;
-            await channel.WriteAsync(new TrafficMessage("configure", nonce,
-                normalized.Select(address => address.ToString()).ToArray(), Revision: nextRevision, Mode: mode), timeout.Token).ConfigureAwait(false);
+            await channel.WriteAsync(new TrafficMessage("configure", nonce, addresses,
+                Revision: nextRevision, Mode: mode, DiskNumber: diskNumber), timeout.Token).ConfigureAwait(false);
             var ready = await channel.ReadAsync(timeout.Token).ConfigureAwait(false);
             if (ready?.Type == "error") throw new InvalidOperationException(SafeError(ready.Error));
             if (ready?.Type != "ready" || ready.Revision != nextRevision || ready.Mode != mode) throw new InvalidDataException("通信監視を開始できませんでした。");
@@ -112,7 +128,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
 
     public async Task SetLocalAddressesAsync(IReadOnlyCollection<IPAddress> addresses, CancellationToken token)
     {
-        if (mode == MonitoringMode.Investigation) throw new InvalidOperationException("調査中の対象は固定されています。");
+        if (mode is MonitoringMode.Investigation or MonitoringMode.Disk) throw new InvalidOperationException("調査中の対象は固定されています。");
         var normalized = TrafficWireProtocol.ParseAddresses(addresses.Select(address => address.ToString()).ToArray());
         await gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -154,6 +170,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
                 nextRevision = ++revision;
                 if (mode == MonitoringMode.Udp) Volatile.Write(ref udpSnapshot, Array.Empty<UdpFlowInfo>());
                 else if (mode == MonitoringMode.Tcp) Volatile.Write(ref tcpSnapshot, Array.Empty<TcpPeerInfo>());
+                else if (mode == MonitoringMode.Disk && !running) Volatile.Write(ref diskSnapshot, null);
                 else if (!running) Volatile.Write(ref investigationSnapshot, null);
                 Interlocked.Exchange(ref droppedEvents, 0);
                 Volatile.Write(ref error, null);
@@ -179,6 +196,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
     private async Task ReadSnapshotsAsync(TrafficChannel activeChannel, CancellationToken token)
     {
         var investigation = mode == MonitoringMode.Investigation ? new InvestigationBatches() : null;
+        var disk = mode == MonitoringMode.Disk ? new CumulativeBatches<ProcessIdentity, DiskTaskRow>(row => row.Process) : null;
         try
         {
             while (!token.IsCancellationRequested)
@@ -203,6 +221,13 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
                         if (message.CaptureLoss) reading = reading with { Incomplete = true };
                         Volatile.Write(ref tcpTraffic, new TcpTrafficSnapshot(tcpTrafficRevision, reading));
                     }
+                    else if (disk is not null)
+                    {
+                        var rows = disk.Add(message, message.DiskRows!);
+                        if (rows is null) continue;
+                        Volatile.Write(ref diskSnapshot, new DiskInvestigationSnapshot(rows, message.DiskTotals!, message.DroppedEvents,
+                            message.CaptureLoss || message.DroppedEvents > 0));
+                    }
                     else
                     {
                         var next = investigation!.Add(message);
@@ -211,7 +236,9 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
                     }
                     Interlocked.Exchange(ref droppedEvents, message.DroppedEvents);
                     Volatile.Write(ref error, message.DroppedEvents > 0 || message.CaptureLoss
-                        ? "記録上限またはイベント欠落のため、一部の通信を記録できませんでした。表示・保存は観測できた範囲です。" : null);
+                        ? mode == MonitoringMode.Disk ? "ディスクの記録上限またはイベント欠落のため、部分記録です。"
+                            : "記録上限またはイベント欠落のため、一部の通信を記録できませんでした。表示・保存は観測できた範囲です。"
+                        : null);
                     logResetCompletion?.TrySetResult();
                 }
                 if (message.Final) break;
@@ -314,6 +341,7 @@ internal sealed class TrafficMonitorClient : IAsyncDisposable
         Volatile.Write(ref tcpSnapshot, Array.Empty<TcpPeerInfo>());
         Volatile.Write(ref tcpTraffic, null);
         Volatile.Write(ref investigationSnapshot, null);
+        Volatile.Write(ref diskSnapshot, null);
         lock (snapshotGate) socketActivity.Clear();
     }
 

@@ -399,7 +399,7 @@ internal sealed class TrafficOverview : UserControl
         if (details.Selected is not { Value: LiveSocket[] rows, Cells: var cells })
         {
             endpoint.Text = resetBaseline.HasValue
-                ? "「調査」で記録中は、送受信した TCP 接続と送信した UDP ポートも表示します。"
+                ? "「通信調査」で記録中は、送受信した TCP 接続と送信した UDP ポートも表示します。"
                 : "UDP の一覧はアプリ別で確認できます。";
             return;
         }

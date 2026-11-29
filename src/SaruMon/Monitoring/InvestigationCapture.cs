@@ -15,15 +15,14 @@ internal sealed record InvestigationSnapshot(IReadOnlyList<InvestigationRow> Row
 
 internal sealed class InvestigationCapture
 {
-    internal const int MaxPathLength = 1024;
+    internal const int MaxPathLength = ObservedProcesses.MaxPathLength;
     private readonly HashSet<IPAddress> localAddresses;
-    private readonly Dictionary<int, Identity> identities = new();
+    private readonly ObservedProcesses identities;
     private readonly Dictionary<(InvestigationProcess Process, IPAddress Address, int Port, InvestigationProtocol Protocol), Entry> entries = new();
     private readonly HashSet<Entry> dirty = new();
     private readonly Dictionary<SocketActivityKey, long> socketActivity = new();
     private readonly object gate = new();
     private readonly int capacity;
-    private readonly Func<int, DateTimeOffset, (long Started, string? Path)> resolve;
     private long dropped;
     private long logCutoff = long.MinValue;
     private bool socketActivityIncomplete;
@@ -33,7 +32,7 @@ internal sealed class InvestigationCapture
     {
         localAddresses = addresses.Select(Normalize).ToHashSet();
         this.capacity = capacity;
-        this.resolve = resolve ?? ResolveProcess;
+        identities = new ObservedProcesses(resolve);
     }
 
     internal void Attach(ETWTraceEventSource source)
@@ -55,13 +54,7 @@ internal sealed class InvestigationCapture
 
     internal void ProcessChanged(int pid, long timestamp, DateTimeOffset time, bool started)
     {
-        if (pid <= 0) return;
-        lock (gate)
-        {
-            if (identities.TryGetValue(pid, out var previous) && timestamp < previous.Boundary) return;
-            if (identities.Count < TrafficWireProtocol.MaxEntries * 2 || identities.ContainsKey(pid))
-                identities[pid] = new Identity(timestamp, started ? time.UtcTicks : 0, !started);
-        }
+        lock (gate) identities.Changed(pid, timestamp, time, started);
     }
 
     internal void ForgetProcessIdentities()
@@ -101,8 +94,8 @@ internal sealed class InvestigationCapture
                 else socketActivityIncomplete = true;
             }
             if (timestamp < logCutoff) return;
-            var identity = IdentityFor(pid, timestamp, time);
-            var process = new InvestigationProcess(pid, identity?.Started ?? 0);
+            var identity = identities.Get(pid, timestamp, time);
+            var process = new InvestigationProcess(pid, identity.Started);
             var key = (process, remote, port, protocol);
             if (!entries.TryGetValue(key, out var entry))
             {
@@ -111,7 +104,7 @@ internal sealed class InvestigationCapture
                     dropped = Add(dropped, 1);
                     return;
                 }
-                entry = new Entry(new InvestigationKey(process, remote.ToString(), port, protocol), identity?.Path, time);
+                entry = new Entry(new InvestigationKey(process, remote.ToString(), port, protocol), identity.Path, time);
                 entries.Add(key, entry);
             }
             if (receiving) entry.Received = Add(entry.Received, bytes);
@@ -150,32 +143,6 @@ internal sealed class InvestigationCapture
 
     internal static long Add(long left, long right) => left > long.MaxValue - right ? long.MaxValue : left + right;
 
-    private Identity? IdentityFor(int pid, long timestamp, DateTimeOffset time)
-    {
-        if (pid <= 0) return null;
-        if (!identities.TryGetValue(pid, out var identity))
-        {
-            if (identities.Count >= TrafficWireProtocol.MaxEntries * 2) return null;
-            identities[pid] = identity = new Identity(0, 0, false);
-        }
-        if (identity.Ended || timestamp < identity.Boundary) return null;
-        if (!identity.Resolved)
-        {
-            var (started, path) = resolve(pid, time);
-            // A reused live PID cannot supply metadata for an earlier event.
-            if (started > 0 && started <= time.UtcTicks)
-            {
-                identity.Started = started;
-                identity.Path = path is { Length: <= MaxPathLength } ? path : null;
-            }
-            identity.Resolved = true;
-        }
-        return identity.Started <= time.UtcTicks ? identity : null;
-    }
-
-    private static (long Started, string? Path) ResolveProcess(int pid, DateTimeOffset eventTime) =>
-        WindowsProcesses.ReadImage(pid, eventTime.UtcTicks, MaxPathLength);
-
     private sealed class Entry(InvestigationKey key, string? path, DateTimeOffset time)
     {
         internal InvestigationKey Key { get; } = key;
@@ -185,12 +152,4 @@ internal sealed class InvestigationCapture
         internal long Sent, Received, Events;
     }
 
-    private sealed class Identity(long boundary, long started, bool ended)
-    {
-        internal long Boundary { get; } = boundary;
-        internal bool Ended { get; } = ended;
-        internal long Started = started;
-        internal bool Resolved;
-        internal string? Path;
-    }
 }

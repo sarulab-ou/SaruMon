@@ -22,14 +22,16 @@ internal sealed class MainForm : Form
     private readonly NotifyIcon systemTray;
     private readonly DiskTrayIndicator diskTray;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
-    private readonly ComboBox adapter = new() { DropDownStyle = ComboBoxStyle.DropDownList, MaxDropDownItems = 12, Dock = DockStyle.Fill, AccessibleName = "監視するインタフェース" };
-    private readonly Label adapterDetail = new() { Dock = DockStyle.Fill, AutoEllipsis = true,
-        TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.FromArgb(104, 116, 134) };
+    private readonly ComboBox adapter = AdapterCombo();
+    private readonly ComboBox investigationAdapter = AdapterCombo();
+    private readonly Label adapterDetail = DashboardStyle.Caption();
+    private readonly Label investigationAdapterDetail = DashboardStyle.Caption();
     private readonly Label footer = DetailLabel();
     private readonly TrafficOverview overview = new();
     // Reuse the existing TCP monitor lifecycle without opening its log view.
     private readonly TcpPeerView tcpMonitor = new() { Visible = false };
     private readonly InvestigationView investigation = new();
+    private readonly DiskInvestigationView diskInvestigation;
     private readonly TasksView tasks = new();
     private readonly ToolTip tips = new();
     private readonly CheckBox unicastOnly = new() { Text = "ユニキャスト通信だけで棒を表示", AutoSize = true, Anchor = AnchorStyles.Left };
@@ -48,6 +50,7 @@ internal sealed class MainForm : Form
     private bool shuttingDown;
     private bool notified;
     private int tick;
+    private AdapterChoice? selectedAdapter;
 
     public MainForm(bool startHidden)
     {
@@ -79,32 +82,13 @@ internal sealed class MainForm : Form
         menu.Items.AddRange([file, help]);
         MainMenuStrip = menu;
 
-        var body = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 12, 24, 14), ColumnCount = 1, RowCount = 5 };
-        body.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        body.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        body.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
-        body.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
-
-        var interfaceHeading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-        interfaceHeading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        interfaceHeading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        interfaceHeading.Controls.Add(new Label { Text = "監視するインタフェース", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 0, 12, 0) }, 0, 0);
-        interfaceHeading.Controls.Add(adapterDetail, 1, 0);
-        body.Controls.Add(interfaceHeading, 0, 0);
-        var choose = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
-        choose.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        choose.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
-        choose.Controls.Add(adapter, 0, 0);
-        var refresh = new Button { Text = "再読み込み", Dock = DockStyle.Fill, Margin = new Padding(10, 0, 0, 3) };
-        refresh.Click += (_, _) => RefreshAdapters();
-        choose.Controls.Add(refresh, 1, 0);
-        body.Controls.Add(choose, 0, 1);
-
+        var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(24, 12, 24, 14) };
         var tabs = new TabControl { Dock = DockStyle.Fill, Margin = Padding.Empty };
         var trafficPage = new TabPage("通信量") { BackColor = DashboardStyle.Canvas };
-        var investigationPage = new TabPage("調査") { BackColor = DashboardStyle.Canvas };
+        var investigationPage = new TabPage("通信調査") { BackColor = DashboardStyle.Canvas };
+        var diskPage = new TabPage("ディスク") { BackColor = DashboardStyle.Canvas };
         var tasksPage = new TabPage("タスク") { BackColor = DashboardStyle.Canvas };
+        diskInvestigation = new DiskInvestigationView(settings, SaveDisplaySettings);
         overview.ReadSocketActivity = investigation.ReadSocketActivity;
         overview.ReverseDnsEnabled = settings.ReverseDnsEnabled;
         overview.ReverseDnsChanged += (_, _) =>
@@ -123,32 +107,20 @@ internal sealed class MainForm : Form
         investigation.ReverseDnsChanged += (_, _) =>
         {
             settings.InvestigationReverseDnsEnabled = investigation.ReverseDnsEnabled;
-            SaveDisplaySettings("調査の逆引き設定");
+            SaveDisplaySettings("通信調査の逆引き設定");
         };
-        trafficPage.Controls.Add(overview);
-        investigationPage.Controls.Add(investigation);
+        var trafficLayout = NetworkPage(adapter, adapterDetail, overview, includeOptions: true);
+        trafficPage.Controls.Add(trafficLayout);
+        investigationPage.Controls.Add(NetworkPage(investigationAdapter, investigationAdapterDetail, investigation));
+        diskPage.Controls.Add(diskInvestigation);
         tasksPage.Controls.Add(tasks);
-        tabs.TabPages.AddRange([trafficPage, investigationPage, tasksPage]);
+        tabs.TabPages.AddRange([trafficPage, investigationPage, diskPage, tasksPage]);
         tabs.SelectedIndexChanged += (_, _) =>
         {
-            var trafficSelected = tabs.SelectedTab == trafficPage;
-            var taskSelected = tabs.SelectedTab == tasksPage;
-            tasks.SetActive(taskSelected && Visible);
-            body.SuspendLayout();
-            try
-            {
-                body.RowStyles[0].Height = taskSelected ? 0 : 28;
-                body.RowStyles[1].Height = taskSelected ? 0 : 40;
-                interfaceHeading.Visible = choose.Visible = !taskSelected;
-                body.RowStyles[3].Height = trafficSelected ? 70 : 0;
-                body.RowStyles[4].Height = trafficSelected ? 27 : 0;
-                foreach (var row in new[] { 3, 4 })
-                    if (body.GetControlFromPosition(0, row) is { } control) control.Visible = trafficSelected;
-            }
-            finally { body.ResumeLayout(); }
+            tasks.SetActive(tabs.SelectedTab == tasksPage && Visible);
         };
         VisibleChanged += (_, _) => tasks.SetActive(Visible && tabs.SelectedTab == tasksPage);
-        body.Controls.Add(tabs, 0, 2);
+        body.Controls.Add(tabs);
 
         var options = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
         options.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -184,11 +156,11 @@ internal sealed class MainForm : Form
         indicatorOptions.Controls.AddRange([unicastOnly, tcpIndicator]);
         options.Controls.Add(indicatorOptions, 0, 1);
         options.SetColumnSpan(indicatorOptions, 2);
-        body.Controls.Add(options, 0, 3);
+        trafficLayout.Controls.Add(options, 0, 2);
         footer.Text = "1秒ごとに更新 · × を押しても監視を続けます";
         footer.Dock = DockStyle.Fill;
         footer.TextAlign = ContentAlignment.MiddleLeft;
-        body.Controls.Add(footer, 0, 4);
+        trafficLayout.Controls.Add(footer, 0, 3);
         Controls.Add(body);
         Controls.Add(menu);
 
@@ -217,7 +189,8 @@ internal sealed class MainForm : Form
         tcpIndicator.CheckedChanged += (_, _) => SetTcpActivityIndicator(tcpIndicator.Checked);
         tcpIndicatorMenu.CheckedChanged += (_, _) => SetTcpActivityIndicator(tcpIndicatorMenu.Checked);
         tcpOnlyMenu.Click += async (_, _) => await SetTcpOnlyModeAsync(!tcpOnlyMode);
-        adapter.SelectedIndexChanged += (_, _) => SelectAdapter();
+        adapter.SelectedIndexChanged += (_, _) => SelectAdapter(adapter);
+        investigationAdapter.SelectedIndexChanged += (_, _) => SelectAdapter(investigationAdapter);
         RefreshAdapters();
         timer.Tick += async (_, _) =>
         {
@@ -236,35 +209,85 @@ internal sealed class MainForm : Form
         if (startHidden) Hide();
     }
 
+    private static ComboBox AdapterCombo() => new() { DropDownStyle = ComboBoxStyle.DropDownList, MaxDropDownItems = 12,
+        Dock = DockStyle.Fill, AccessibleName = "監視するインタフェース" };
+
+    private TableLayoutPanel NetworkPage(ComboBox selector, Label detail, Control content, bool includeOptions = false)
+    {
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = includeOptions ? 4 : 2 };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        if (includeOptions)
+        {
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
+        }
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Padding = new Padding(10, 3, 4, 1) };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
+        header.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        heading.Controls.Add(new Label { Text = "監視するインタフェース", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 0, 12, 0) }, 0, 0);
+        heading.Controls.Add(detail, 1, 0);
+        header.Controls.Add(heading, 0, 0);
+        header.SetColumnSpan(heading, 2);
+        header.Controls.Add(selector, 0, 1);
+        var refresh = new Button { Text = "再読み込み", Dock = DockStyle.Fill, Margin = new Padding(6, 0, 0, 3) };
+        refresh.Click += (_, _) => RefreshAdapters();
+        header.Controls.Add(refresh, 1, 1);
+        layout.Controls.Add(header, 0, 0);
+        layout.Controls.Add(content, 0, 1);
+        return layout;
+    }
+
     private void RefreshAdapters()
     {
-        if (adapter.DroppedDown) return;
-        var selectedId = (adapter.SelectedItem as AdapterChoice)?.Id ?? settings.InterfaceId;
+        if (adapter.DroppedDown || investigationAdapter.DroppedDown) return;
+        var selectedId = selectedAdapter?.Id ?? settings.InterfaceId;
         try
         {
             var available = TrafficNetwork.GetInterfaces();
+            var choices = available.Select(item => new AdapterChoice(item.Id, item.ToString(), item)).ToList();
+            if (selectedId is not null && choices.All(x => x.Id != selectedId))
+                choices.Add(new AdapterChoice(selectedId, "前回のインタフェース（見つかりません）", null));
+            var index = selectedId is null ? (choices.Count > 0 ? 0 : -1) : choices.FindIndex(x => x.Id == selectedId);
             refreshing = true;
-            adapter.BeginUpdate();
-            adapter.Items.Clear();
-            foreach (var item in available) adapter.Items.Add(new AdapterChoice(item.Id, item.ToString(), item));
-            if (selectedId != null && available.All(x => x.Id != selectedId))
-                adapter.Items.Add(new AdapterChoice(selectedId, "前回のインタフェース（見つかりません）", null));
-            adapter.SelectedIndex = selectedId == null ? (adapter.Items.Count > 0 ? 0 : -1) :
-                adapter.Items.Cast<AdapterChoice>().ToList().FindIndex(x => x.Id == selectedId);
+            foreach (var selector in new[] { adapter, investigationAdapter })
+            {
+                selector.BeginUpdate();
+                try
+                {
+                    selector.Items.Clear();
+                    selector.Items.AddRange(choices.ToArray());
+                    selector.SelectedIndex = index;
+                }
+                finally { selector.EndUpdate(); }
+            }
+            selectedAdapter = index < 0 ? null : choices[index];
             UpdateAdapterDetail();
         }
         catch (NetworkInformationException ex)
         {
             footer.Text = "インタフェースの取得に失敗: " + ex.Message;
         }
-        finally { adapter.EndUpdate(); refreshing = false; }
-        if (settings.InterfaceId == null) SelectAdapter();
+        finally { refreshing = false; }
+        if (settings.InterfaceId == null && selectedAdapter is not null)
+        {
+            settings.InterfaceId = selectedAdapter.Id;
+            SaveDisplaySettings("インタフェースの選択");
+        }
     }
 
-    private void SelectAdapter()
+    private void SelectAdapter(ComboBox selector)
     {
-        if (refreshing) return;
-        if (adapter.SelectedItem is not AdapterChoice selected) return;
+        if (refreshing || selector.SelectedItem is not AdapterChoice selected || selected.Id == selectedAdapter?.Id) return;
+        refreshing = true;
+        try { (selector == adapter ? investigationAdapter : adapter).SelectedItem = selected; }
+        finally { refreshing = false; }
+        selectedAdapter = selected;
         settings.InterfaceId = selected.Id;
         sampler.Reset();
         overview.ResetGraph();
@@ -279,22 +302,23 @@ internal sealed class MainForm : Form
 
     private void UpdateAdapterDetail()
     {
-        var choice = adapter.SelectedItem as AdapterChoice;
+        var choice = selectedAdapter;
         var item = choice?.Interface;
         overview.SetInterface(item);
         tcpMonitor.SetInterface(item);
         investigation.SetInterface(item);
-        adapterDetail.Text = item is not null
+        adapterDetail.Text = investigationAdapterDetail.Text = item is not null
             ? item.Description + "  ·  " + (item.Addresses.Count == 0 ? "IP アドレスなし" : string.Join("  /  ", item.Addresses))
             : choice is null ? "利用できるインタフェースがありません。" : "再接続を待っています。";
         tips.SetToolTip(adapterDetail, adapterDetail.Text);
+        tips.SetToolTip(investigationAdapterDetail, investigationAdapterDetail.Text);
     }
 
     private void Poll()
     {
         if (exiting) return;
         if (++tick % 5 == 0) RefreshAdapters();
-        var selected = adapter.SelectedItem as AdapterChoice;
+        var selected = selectedAdapter;
         var sample = selected == null ? null : sampler.Sample(TrafficNetwork.ReadCounters(selected.Id), clock.Elapsed);
         latestSample = sample;
         tcpTraffic = tcpTrafficMeter.Read(tcpMonitor.LiveTraffic);
@@ -427,7 +451,7 @@ internal sealed class MainForm : Form
         // Icons are cached. Avoid repeated shell/window notifications while the state is unchanged.
         if (!ReferenceEquals(tray.Icon, trafficIcon)) tray.Icon = trafficIcon;
         if (!ReferenceEquals(Icon, trafficIcon)) Icon = trafficIcon;
-        var name = (adapter.SelectedItem as AdapterChoice)?.Interface?.Name ?? "未選択";
+        var name = selectedAdapter?.Interface?.Name ?? "未選択";
         const int tooltipLimit = 63;
         const string namedTitle = "SaruMon · ";
         var scope = tcpOnlyMode ? "TCP" : "全体";
@@ -471,11 +495,12 @@ internal sealed class MainForm : Form
         "左の紫の棒は読み込みで、上から下へ伸びます。右のオレンジの棒は書き込みで、下から上へ伸びます。\n"
         + "棒は約1秒ごとに更新します。灰色の印は取得不可を表します。マウスを重ねると、ディスク名と両方の速度（MB/s）が分かります。\n\n"
         + "通知領域の右クリックメニューの「表示するディスク」で対象を選べます。初期設定の「Windows のディスク（自動）」は、Windows が入っている物理ディスクを表示します。\n"
-        + "「ディスク読み書きを表示」のチェックを外すと、アイコンを隠して計測を止めます。設定は次回起動時にも引き継ぎます。",
+        + "「ディスク読み書きを表示」のチェックを外すと、アイコンを隠して計測を止めます。設定は次回起動時にも引き継ぎます。\n\n"
+        + "「ディスク」タブでは、対象を選んで「記録開始（管理者）」を押すと、読み書きをタスク別に集計できます。停止後も全件CSVで保存できます。",
         "SaruMon ディスク読み書きアイコン", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void ShowHelp() => MessageBox.Show(this,
-        "1. 監視するインタフェースを選択します。\n2. 通知領域に格納すると、白地の棒グラフで通信量を確認できます。\n\n左の緑は受信で、上から下へ伸びます。右の赤は送信で、下から上へ伸びます。\n1秒ごとに、通信量に応じて1ピクセル刻みで伸びます。約8.2 kbps以下の通信は1ピクセル、約134.2 Mbps以上は最大の高さです。\n通信がない方向の棒は消え、未接続はオレンジの × です。\n「ユニキャスト通信だけで棒を表示」をオンにすると、ユニキャスト通信があった方向だけ棒を表示します。高さはその方向の全通信量です。\n管理者権限は不要で、TCP・UDPとLAN内の個別通信を含みます。設定は次回起動時も引き継ぎます。\n「TCP通信の目安で棒を表示」では、選択した回線とPC全体のTCPで同じ区間に通信が増えた方向を表示します。高さはその方向の全通信量です。\nPC内や別回線のTCPが選択回線のUDPと重なると点灯する場合があります。管理者権限は不要です。\n通知領域メニューの「通知領域をTCP通信だけにする（管理者権限）」をオンにすると、選択インタフェースのTCPの棒と速度を通知領域に表示します。\nPC内で完結する通信は除きます。TCP観測は起動時にオフです。\n「通信量」タブには、回線全体の速度・合計・直近5分のグラフと、現在のTCP接続を表示します。\n通常権限で「アプリ別」にTCP接続とUDPのローカルIP・ポート・PIDを表示します。UDPの宛先IP・ポートは「調査」で確認できます。\n「DNSで逆引き」をオンにすると、TCP宛先IPに取得できたホスト名を添えます。\n速度はビット毎秒（bps、kbps、Mbpsなど）で表示します。合計の単位はバイトです。\n合計は現在のインタフェースを選択してからの通信量です。\n\n「調査」タブの「記録開始（管理者）」でTCP・UDP通信を記録します。\n「アプリ別」または「宛先別」でまとめ、同じIPへの通信の内訳を確認できます。\n「DNSで逆引き」をオンにすると、TCP・UDPの宛先IPにホスト名を添えます。\n上りはTCPとUDPの合計、下りはTCPの観測量です。\n停止後も「調査レポート…」でMarkdown、「全件CSV…」で集計を保存できます。\n\n「タスク」タブで実行中のプロセス、CPU使用率、メモリ、親プロセスなどを確認できます。列見出しで並べ替えられます。\n各タブの一覧で右クリックすると、タスクの終了を要求できます。強制終了は対象のPIDを確認してから実行します。\n\nアイコンが隠れている場合は、タスクバー右端の ∧ を開き、SaruMon を時計の近くへドラッグしてください。\nアイコンのクリック、または SaruMon の再起動で画面が開きます。\n終了するには、メニューの「終了」を選びます。\n\n更新は「ヘルプ → 更新を確認」から実行できます。",
+        "1. 監視するインタフェースを選択します。\n2. 通知領域に格納すると、白地の棒グラフで通信量を確認できます。\n\n左の緑は受信で、上から下へ伸びます。右の赤は送信で、下から上へ伸びます。\n1秒ごとに、通信量に応じて1ピクセル刻みで伸びます。約8.2 kbps以下の通信は1ピクセル、約134.2 Mbps以上は最大の高さです。\n通信がない方向の棒は消え、未接続はオレンジの × です。\n「ユニキャスト通信だけで棒を表示」をオンにすると、ユニキャスト通信があった方向だけ棒を表示します。高さはその方向の全通信量です。\n管理者権限は不要で、TCP・UDPとLAN内の個別通信を含みます。設定は次回起動時も引き継ぎます。\n「TCP通信の目安で棒を表示」では、選択した回線とPC全体のTCPで同じ区間に通信が増えた方向を表示します。高さはその方向の全通信量です。\nPC内や別回線のTCPが選択回線のUDPと重なると点灯する場合があります。管理者権限は不要です。\n通知領域メニューの「通知領域をTCP通信だけにする（管理者権限）」をオンにすると、選択インタフェースのTCPの棒と速度を通知領域に表示します。\nPC内で完結する通信は除きます。TCP観測は起動時にオフです。\n「通信量」タブには、回線全体の速度・合計・直近5分のグラフと、現在のTCP接続を表示します。\n通常権限で「アプリ別」にTCP接続とUDPのローカルIP・ポート・PIDを表示します。UDPの宛先IP・ポートは「通信調査」で確認できます。\n「DNSで逆引き」をオンにすると、TCP宛先IPに取得できたホスト名を添えます。\n速度はビット毎秒（bps、kbps、Mbpsなど）で表示します。合計の単位はバイトです。\n合計は現在のインタフェースを選択してからの通信量です。\n\n「通信調査」タブの「記録開始（管理者）」でTCP・UDP通信を記録します。\n「アプリ別」または「宛先別」でまとめ、同じIPへの通信の内訳を確認できます。\n「DNSで逆引き」をオンにすると、TCP・UDPの宛先IPにホスト名を添えます。\n上りはTCPとUDPの合計、下りはTCPの観測量です。\n停止後も「調査レポート…」でMarkdown、「全件CSV…」で集計を保存できます。\n\n「タスク」タブで実行中のプロセス、CPU使用率、メモリ、親プロセスなどを確認できます。列見出しで並べ替えられます。\n「通信量」「通信調査」「タスク」の一覧で右クリックすると、タスクの終了を要求できます。強制終了は対象のPIDを確認してから実行します。\n\nアイコンが隠れている場合は、タスクバー右端の ∧ を開き、SaruMon を時計の近くへドラッグしてください。\nアイコンのクリック、または SaruMon の再起動で画面が開きます。\n終了するには、メニューの「終了」を選びます。\n\n更新は「ヘルプ → 更新を確認」から実行できます。",
         "SaruMon の使い方", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     public async void RequestExit()
@@ -486,6 +511,7 @@ internal sealed class MainForm : Form
         Enabled = false;
         try
         {
+            await diskInvestigation.ShutdownAsync();
             await tcpMonitor.ShutdownAsync();
             await investigation.ShutdownAsync();
         }

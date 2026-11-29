@@ -13,6 +13,7 @@ internal sealed class AppSettings
     public bool InvestigationReverseDnsEnabled { get; set; }
     public bool ShowDiskActivity { get; set; } = true;
     public string? DiskActivityInstance { get; set; }
+    public string? DiskInvestigationInstance { get; set; }
 
     public static AppSettings Load()
     {

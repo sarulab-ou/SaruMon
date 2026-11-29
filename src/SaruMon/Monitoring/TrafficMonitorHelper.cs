@@ -33,6 +33,7 @@ internal static class TrafficMonitorHelper
         UdpFlowTracker? udpTracker = null;
         TcpPeerTracker? tcpTracker = null;
         InvestigationCapture? investigation = null;
+        DiskInvestigationCapture? disk = null;
         NetworkAddressChangedEventHandler? hostAddressesChanged = null;
         var trafficClock = new Stopwatch();
         var stateGate = new object();
@@ -50,8 +51,12 @@ internal static class TrafficMonitorHelper
             var initial = await channel.ReadAsync(handshake.Token).ConfigureAwait(false);
             if (initial?.Type != "configure" || initial.Nonce != arguments.Nonce || initial.Revision <= 0 || initial.Mode != arguments.Mode)
                 throw new InvalidDataException("通信監視の初期設定が不正です。");
-            var addresses = TrafficWireProtocol.ParseAddresses(initial.Addresses);
-            if (arguments.Mode == MonitoringMode.Udp) udpTracker = new UdpFlowTracker(maxFlows: TrafficWireProtocol.MaxEntries);
+            var isDisk = arguments.Mode == MonitoringMode.Disk;
+            if (isDisk ? initial.Addresses is not null : initial.DiskNumber is not null)
+                throw new InvalidDataException("監視対象の種類が一致しません。");
+            var addresses = isDisk ? [] : TrafficWireProtocol.ParseAddresses(initial.Addresses);
+            if (isDisk) disk = new DiskInvestigationCapture(TrafficWireProtocol.ParseDiskNumber(initial.DiskNumber));
+            else if (arguments.Mode == MonitoringMode.Udp) udpTracker = new UdpFlowTracker(maxFlows: TrafficWireProtocol.MaxEntries);
             else if (arguments.Mode == MonitoringMode.Investigation) investigation = new InvestigationCapture(addresses);
             else
             {
@@ -64,9 +69,10 @@ internal static class TrafficMonitorHelper
             revision = initial.Revision;
             // Descriptive and stable per user/logon session: never fill the system logger slots with random sessions.
             var sessionName = $"SaruMon.Traffic.{arguments.Mode}.{arguments.UserSid}.{parent.SessionId}";
-            session = new TrafficEtwSession(sessionName, includeProcesses: investigation is not null);
+            session = new TrafficEtwSession(sessionName, includeProcesses: investigation is not null, disk: disk is not null);
             source = new ETWTraceEventSource(sessionName, TraceEventSourceType.Session);
             investigation?.Attach(source);
+            disk?.Attach(source);
             if (udpTracker is not null)
             {
                 source.Kernel.UdpIpSend += data => udpTracker.Record(data.saddr, data.sport, data.daddr, data.dport, data.size, CaptureTimestamp(data));
@@ -112,7 +118,8 @@ internal static class TrafficMonitorHelper
                         if (message.Revision <= revision) throw new InvalidDataException("監視設定の順序が不正です。");
                         if (message.Type == "configure")
                         {
-                            if (investigation is not null) throw new InvalidDataException("調査中の対象は固定されています。");
+                            if (investigation is not null || disk is not null || message.DiskNumber is not null)
+                                throw new InvalidDataException("調査中の対象は固定されています。");
                             var updated = TrafficWireProtocol.ParseAddresses(message.Addresses);
                             // Even adapters sharing an address set must start a fresh observation window.
                             SetAddresses(Array.Empty<IPAddress>());
@@ -123,7 +130,8 @@ internal static class TrafficMonitorHelper
                             logLossBaseline = session.Loss;
                             // The ETW session and Stopwatch both use the Windows performance counter.
                             var cutoff = Stopwatch.GetTimestamp();
-                            if (investigation is not null) investigation.ResetLog(cutoff);
+                            if (disk is not null) disk.Reset(cutoff);
+                            else if (investigation is not null) investigation.ResetLog(cutoff);
                             else if (tcpTracker is not null) tcpTracker.ResetPeers(cutoff);
                             else udpTracker!.ResetFlows(cutoff);
                         }
@@ -172,7 +180,7 @@ internal static class TrafficMonitorHelper
             try { source?.Dispose(); } catch (Exception) { exitCode = 4; }
             await ObserveAsync(consumer).ConfigureAwait(false);
             try { session?.Dispose(); } catch (Exception) { exitCode = 4; }
-            if ((udpTracker is not null || tcpTracker is not null || investigation is not null)
+            if ((udpTracker is not null || tcpTracker is not null || investigation is not null || disk is not null)
                 && session is not null && channel is not null && pipe.IsConnected)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -196,6 +204,17 @@ internal static class TrafficMonitorHelper
             var loss = session!.Loss;
             var lostEvents = unchecked(loss.Events - logLossBaseline.Events);
             var lostBuffers = loss.Buffers != logLossBaseline.Buffers;
+            if (disk is not null)
+            {
+                if (loss != lastInvestigationLoss)
+                {
+                    disk.ForgetProcessIdentities();
+                    lastInvestigationLoss = loss;
+                }
+                var updates = disk.TakeUpdates(out var totals, out var omitted);
+                return new TrafficMessage("snapshot", Revision: revision, Mode: arguments.Mode, DiskRows: updates, DiskTotals: totals,
+                    DroppedEvents: InvestigationCapture.Add(omitted, lostEvents), CaptureLoss: failed || lostBuffers, SampledAt: DateTimeOffset.UtcNow);
+            }
             if (investigation is not null)
             {
                 var observationLoss = loss != lastInvestigationLoss;
@@ -227,19 +246,21 @@ internal static class TrafficMonitorHelper
 
         async Task WriteSnapshotAsync(TrafficMessage message, CancellationToken token)
         {
-            if (message.InvestigationRows is not { Length: > TrafficWireProtocol.InvestigationChunkSize } rows)
+            var count = message.InvestigationRows?.Length ?? message.DiskRows?.Length ?? 0;
+            if (count <= TrafficWireProtocol.InvestigationChunkSize)
             {
                 await channel!.WriteAsync(message, token).ConfigureAwait(false);
                 return;
             }
             var chunk = 0;
-            for (var offset = 0; offset < rows.Length; offset += TrafficWireProtocol.InvestigationChunkSize)
+            for (var offset = 0; offset < count; offset += TrafficWireProtocol.InvestigationChunkSize)
             {
-                var end = Math.Min(rows.Length, offset + TrafficWireProtocol.InvestigationChunkSize);
-                var more = end < rows.Length;
+                var end = Math.Min(count, offset + TrafficWireProtocol.InvestigationChunkSize);
+                var more = end < count;
                 await channel!.WriteAsync(message with
                 {
-                    InvestigationRows = rows[offset..end], Chunk = chunk++, More = more, Final = message.Final && !more,
+                    InvestigationRows = message.InvestigationRows?[offset..end], DiskRows = message.DiskRows?[offset..end],
+                    Chunk = chunk++, More = more, Final = message.Final && !more,
                     SocketActivity = offset == 0 ? message.SocketActivity : null,
                     SocketActivityIncomplete = offset == 0 && message.SocketActivityIncomplete
                 }, token).ConfigureAwait(false);
@@ -286,7 +307,7 @@ internal static class TrafficMonitorHelper
     internal static bool TryParseArguments(string[] args, out HelperArguments arguments)
     {
         arguments = default;
-        if (args.Length != 7 || args[0] != "--traffic-helper" || args[1] is not ("udp" or "tcp" or "investigation")
+        if (args.Length != 7 || args[0] != "--traffic-helper" || args[1] is not ("udp" or "tcp" or "investigation" or "disk")
             || !TrafficWireProtocol.IsPipeName(args[2]) || !TrafficWireProtocol.IsNonce(args[3])
             || !int.TryParse(args[4], NumberStyles.None, CultureInfo.InvariantCulture, out var parentId) || parentId <= 0
             || !long.TryParse(args[5], NumberStyles.None, CultureInfo.InvariantCulture, out var startTicks) || startTicks <= 0
@@ -294,7 +315,13 @@ internal static class TrafficMonitorHelper
             return false;
         try { _ = new SecurityIdentifier(args[6]); }
         catch (ArgumentException) { return false; }
-        var mode = args[1] == "udp" ? MonitoringMode.Udp : args[1] == "tcp" ? MonitoringMode.Tcp : MonitoringMode.Investigation;
+        var mode = args[1] switch
+        {
+            "udp" => MonitoringMode.Udp,
+            "tcp" => MonitoringMode.Tcp,
+            "disk" => MonitoringMode.Disk,
+            _ => MonitoringMode.Investigation
+        };
         arguments = new HelperArguments(mode,
             args[2], args[3], parentId, startTicks, args[6]);
         return true;

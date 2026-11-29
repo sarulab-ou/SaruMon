@@ -56,7 +56,7 @@ internal static class Program
                 + TcpConnectionTests.Run() + UdpEndpointTests.Run() + ReverseDnsTests.Run() + UpdateTests.Run()
                 + UdpFlowTests.Run() + TrafficProtocolTests.Run() + ConnectionLogTests.Run()
                 + TcpPeerTests.Run() + TcpLogTests.Run()
-                + SingleInstanceTests.Run() + InstallationTests.Run() + InvestigationTests.Run() + ProcessTests.Run();
+                + SingleInstanceTests.Run() + InstallationTests.Run() + InvestigationTests.Run() + DiskInvestigationTests.Run() + ProcessTests.Run();
             Console.WriteLine($"PASS: {count} tests");
             return 0;
         }

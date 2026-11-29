@@ -6,12 +6,22 @@ internal sealed class TrafficGraph : Control
 {
     private const int HistorySeconds = 300;
     private readonly Queue<(double Down, double Up)> samples = new();
-    public TrafficGraph()
+    private readonly string title;
+    private readonly Func<double, string> format;
+    private readonly Color firstColor, secondColor;
+
+    public TrafficGraph() : this("通信速度", MainForm.FormatBitRate, TrafficIcons.ReceiveColor, TrafficIcons.SendColor) { }
+
+    internal TrafficGraph(string title, Func<double, string> format, Color firstColor, Color secondColor)
     {
+        this.title = title;
+        this.format = format;
+        this.firstColor = firstColor;
+        this.secondColor = secondColor;
         DoubleBuffered = true;
         BackColor = DashboardStyle.Surface;
         ForeColor = DashboardStyle.Muted;
-        AccessibleName = "直近5分の通信速度グラフ";
+        AccessibleName = $"直近5分の{title}グラフ";
     }
 
     public void Add(double down, double up)
@@ -36,13 +46,13 @@ internal sealed class TrafficGraph : Control
             var y = area.Top + area.Height * i / 3;
             g.DrawLine(grid, area.Left, y, area.Right, y);
         }
-        TextRenderer.DrawText(g, "通信速度  /  " + MainForm.FormatBitRate(ceiling), Font, new Point(10, 5), ForeColor);
+        TextRenderer.DrawText(g, title + "  /  " + format(ceiling), Font, new Point(10, 5), ForeColor);
         TextRenderer.DrawText(g, "5分前", Font, new Point(10, Height - 23), ForeColor);
         TextRenderer.DrawText(g, "現在", Font, new Rectangle(0, Height - 23, Width - 10, 23), ForeColor, TextFormatFlags.Right);
         var data = samples.ToArray();
         if (data.Length < 2) return;
-        Draw(TrafficIcons.ReceiveColor, x => x.Down);
-        Draw(TrafficIcons.SendColor, x => x.Up);
+        Draw(firstColor, x => x.Down);
+        Draw(secondColor, x => x.Up);
 
         void Draw(Color color, Func<(double Down, double Up), double> select)
         {
