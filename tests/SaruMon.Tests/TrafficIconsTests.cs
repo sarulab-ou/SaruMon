@@ -116,7 +116,7 @@ internal static class TrafficIconsTests
             var interior = size - 2 * border;
             var lane = (interior - 1) / 2;
             var blue = Color.FromArgb(0, 105, 200).ToArgb();
-            var orange = Color.FromArgb(197, 88, 0).ToArgb();
+            var black = Color.Black.ToArgb();
             var white = Color.White.ToArgb();
             var frame = Color.FromArgb(181, 181, 186).ToArgb();
             foreach (var (cpu, memory, cpuWidth, memoryWidth) in new[]
@@ -131,7 +131,7 @@ internal static class TrafficIconsTests
                 {
                     var outside = x < border || x >= size - border || y < border || y >= size - border;
                     var expected = outside ? frame : y < border + lane && x < border + cpuWidth ? blue
-                        : y >= size - border - lane && x < border + memoryWidth ? orange : white;
+                        : y >= size - border - lane && x < border + memoryWidth ? black : white;
                     Assert(bitmap.GetPixel(x, y).ToArgb() == expected,
                         "Both lanes must independently fill from the left and preserve the white separation and gray frame.");
                 }
@@ -141,7 +141,7 @@ internal static class TrafficIconsTests
             var center = size / 2;
             var markerOffset = (lane - Math.Min(lane, border)) / 2;
             Assert(missingCpu.GetPixel(center, border + markerOffset).ToArgb() != white
-                && missingCpu.GetPixel(center, size - border - 1).ToArgb() == orange
+                && missingCpu.GetPixel(center, size - border - 1).ToArgb() == black
                 && missingMemory.GetPixel(center, border).ToArgb() == blue
                 && missingMemory.GetPixel(center, size - border - lane + markerOffset).ToArgb() != white,
                 "Each unavailable lane must remain distinguishable from zero without masking the other reading.");

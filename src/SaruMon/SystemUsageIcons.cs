@@ -3,7 +3,7 @@ namespace SaruMon;
 internal sealed class SystemUsageIcons : IDisposable
 {
     internal static readonly Color CpuColor = Color.FromArgb(0, 105, 200);
-    internal static readonly Color MemoryColor = Color.FromArgb(197, 88, 0);
+    internal static readonly Color MemoryColor = Color.Black;
     private static readonly Color UnavailableColor = Color.FromArgb(76, 94, 113);
 
     private readonly int size;
