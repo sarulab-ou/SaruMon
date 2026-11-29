@@ -55,8 +55,8 @@ dotnet run --project tests/SaruMon.Tests/SaruMon.Tests.csproj --configuration Re
 | `artifacts/publish/win-x64/SaruMon.exe` | 配布用の単一 EXE |
 | `artifacts/SaruMon-win-x64.zip` | ポータブル版・アプリ内更新用 |
 | `artifacts/SaruMon-win-x64.zip.sha256` | アプリ内更新で照合するハッシュ |
-| `artifacts/SaruMon-0.1.26-Setup-x64.exe` | v0.1.26 インストーラー |
-| `artifacts/SaruMon-0.1.26-SHA256SUMS.txt` | v0.1.26 インストーラーの SHA-256 |
+| `artifacts/SaruMon-0.1.27-Setup-x64.exe` | v0.1.27 インストーラー |
+| `artifacts/SaruMon-0.1.27-SHA256SUMS.txt` | v0.1.27 インストーラーの SHA-256 |
 
 ビルド成果物は Git に追加しません。公開手順は [releasing.md](releasing.md) を参照してください。
 
@@ -67,7 +67,7 @@ dotnet run --project tests/SaruMon.Tests/SaruMon.Tests.csproj --configuration Re
 「Windows ログイン時に起動」コンポーネントは既定で選択され、現在のユーザーのログイン時にインストール先の `SaruMon.exe --tray` を実行するよう登録します。対話形式ではチェックを外せます。サイレントインストールで登録を無効にする場合は `/NoStartup` を指定します。
 
 ```powershell
-Start-Process -FilePath '.\artifacts\SaruMon-0.1.26-Setup-x64.exe' -ArgumentList '/S', '/NoStartup' -WindowStyle Hidden -Wait
+Start-Process -FilePath '.\artifacts\SaruMon-0.1.27-Setup-x64.exe' -ArgumentList '/S', '/NoStartup' -WindowStyle Hidden -Wait
 ```
 
 ZIP 版はアプリ内で自動起動を有効にします。インストーラーの自動起動登録は、Windows の通知領域でアイコンを常時表示する設定を変更しません。表示位置は起動後に利用者が調整します。
@@ -103,6 +103,8 @@ ZIP 版はアプリ内で自動起動を有効にします。インストーラ�
 「通信量」のリセットは回線カウンターの基準値とグラフを初期化し、「タスク」のリセットはプロセスごとのCPU計測の基準値を初期化します。「調査」のリセットは、既存の補助プロセスに集計の初期化を要求します。補助プロセスはETWイベントの時刻でリセット前の通信を除外し、集計を続けます。画面側では旧リビジョンの集計と分割データを破棄し、新しいリビジョンの最初の集計で完了を確認します。
 
 「タスク」は表示中だけ、バックグラウンドで約1秒ごとに Windows のプロセス一覧を読み取ります。CPU使用率は同じPID・開始時刻の累積CPU時間の差を、経過時間と全論理プロセッサ数で割って計算します。親の名前は、一覧に同じ親PIDがあり、開始時刻から親子関係を確認できるときに表示します。実行ファイルのパスは選択時に取得します。各タブの終了メニューは表示時点の対象を保持し、操作時に開始時刻とWindowsの重要プロセス指定を確認します。強制終了には確認したプロセスと同じハンドルを使います。
+
+通知領域のCPU・メモリアイコンは、通信量アイコンと同じ枠、白地、段の間隔を使います。上段はPC全体のCPU使用率、下段は `GlobalMemoryStatusEx` の `dwMemoryLoad` による物理メモリ使用率です。両方を既存の1秒間隔で更新し、バーのピクセル幅でキャッシュキーを作ります。
 
 ## v0.1.17までのTCP接続先と逆引き
 

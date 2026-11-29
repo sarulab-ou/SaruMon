@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using SaruMon.Monitoring;
 
 namespace SaruMon.Tests;
 
@@ -12,8 +13,9 @@ internal static class TrafficIconsTests
         RatesUseIntegerPixelHeights();
         CacheRemainsBounded();
         DisposedCacheCannotReturnReleasedIcons();
-        CpuBarFillsByPercentage();
-        return 5;
+        SystemBarsFillByPercentage();
+        Assert(MemoryUsageMeter.ReadPercentage() is >= 0 and <= 100, "Windows must report physical memory use as a percentage.");
+        return 6;
     }
 
     private static void BarsGrowFromOppositeEdges()
@@ -21,8 +23,8 @@ internal static class TrafficIconsTests
         foreach (var (size, border) in new[] { (16, 1), (20, 1), (24, 2), (32, 2) })
         {
             using var icons = new TrafficIcons(size);
-            using var cpuIcons = new CpuUsageIcons(size);
-            using var cpu = cpuIcons.GetIcon(50).ToBitmap();
+            using var systemIcons = new SystemUsageIcons(size);
+            using var system = systemIcons.GetIcon(50, 75).ToBitmap();
             using var idle = icons.Idle.ToBitmap();
             using var receive = icons.GetIcon(true, 128 * 1024, 0).ToBitmap();
             using var send = icons.GetIcon(true, 0, 128 * 1024).ToBitmap();
@@ -52,7 +54,7 @@ internal static class TrafficIconsTests
                     for (var y = 0; y < size; y++)
                     {
                         if (x < border || x >= size - border || y < border || y >= size - border)
-                            Assert(bitmap.GetPixel(x, y) == cpu.GetPixel(x, y), "The traffic and CPU icons must have identical frames.");
+                            Assert(bitmap.GetPixel(x, y) == system.GetPixel(x, y), "Traffic and system usage must have identical frames.");
                     }
                 }
             }
@@ -106,38 +108,48 @@ internal static class TrafficIconsTests
         throw new InvalidOperationException("A disposed cache returned an invalid native icon.");
     }
 
-    private static void CpuBarFillsByPercentage()
+    private static void SystemBarsFillByPercentage()
     {
         foreach (var (size, border) in new[] { (16, 1), (20, 1), (24, 2), (32, 2) })
         {
-            using var icons = new CpuUsageIcons(size);
-            using var unavailable = icons.GetIcon(null).ToBitmap();
-            using var idle = icons.GetIcon(0).ToBitmap();
-            using var half = icons.GetIcon(50).ToBitmap();
-            using var full = icons.GetIcon(100).ToBitmap();
-            var center = size / 2;
-            var blue = Color.FromArgb(87, 192, 255).ToArgb();
-            var track = Color.FromArgb(150, 150, 160).ToArgb();
+            using var icons = new SystemUsageIcons(size);
+            var interior = size - 2 * border;
+            var lane = (interior - 1) / 2;
+            var blue = Color.FromArgb(0, 105, 200).ToArgb();
+            var orange = Color.FromArgb(197, 88, 0).ToArgb();
+            var white = Color.White.ToArgb();
             var frame = Color.FromArgb(181, 181, 186).ToArgb();
-            var markerRow = (size - border) / 2;
-            Assert(idle.GetPixel(center, markerRow) != unavailable.GetPixel(center, markerRow),
-                "Idle and unavailable states must be visually distinguishable.");
-            for (var y = 0; y < size; y++)
+            foreach (var (cpu, memory, cpuWidth, memoryWidth) in new[]
             {
+                (0, 0, 0, 0), (50, 75, interior / 2, 75 * interior / 100), (100, 100, interior, interior),
+                (1, 99, 1, interior - 1), (110, -5, interior, 0)
+            })
+            {
+                using var bitmap = icons.GetIcon(cpu, memory).ToBitmap();
+                for (var y = 0; y < size; y++)
                 for (var x = 0; x < size; x++)
                 {
-                    if (x < border || x >= size - border || y < border || y >= size - border)
-                    {
-                        Assert(half.GetPixel(x, y).ToArgb() == frame, "The light gray frame must enclose the square meter.");
-                        continue;
-                    }
-                    Assert(idle.GetPixel(x, y).ToArgb() == track, "The empty CPU meter must have a plain track.");
-                    Assert(half.GetPixel(x, y).ToArgb() == (x < center ? blue : track),
-                        "Half CPU load must fill the left half of the full-height track.");
-                    Assert(full.GetPixel(x, y).ToArgb() == blue, "Full CPU load must fill the entire track.");
+                    var outside = x < border || x >= size - border || y < border || y >= size - border;
+                    var expected = outside ? frame : y < border + lane && x < border + cpuWidth ? blue
+                        : y >= size - border - lane && x < border + memoryWidth ? orange : white;
+                    Assert(bitmap.GetPixel(x, y).ToArgb() == expected,
+                        "Both lanes must independently fill from the left and preserve the white separation and gray frame.");
                 }
             }
-            Assert(ReferenceEquals(icons.GetIcon(50), icons.GetIcon(51)), "Equal bar widths must reuse the cached CPU icon.");
+            using var missingCpu = icons.GetIcon(null, 100).ToBitmap();
+            using var missingMemory = icons.GetIcon(100, null).ToBitmap();
+            var center = size / 2;
+            var markerOffset = (lane - Math.Min(lane, border)) / 2;
+            Assert(missingCpu.GetPixel(center, border + markerOffset).ToArgb() != white
+                && missingCpu.GetPixel(center, size - border - 1).ToArgb() == orange
+                && missingMemory.GetPixel(center, border).ToArgb() == blue
+                && missingMemory.GetPixel(center, size - border - lane + markerOffset).ToArgb() != white,
+                "Each unavailable lane must remain distinguishable from zero without masking the other reading.");
+            Assert(ReferenceEquals(icons.GetIcon(50, 50), icons.GetIcon(51, 51)), "Equal pixel widths must reuse the cached icon.");
+            for (var cpu = 0; cpu <= 100; cpu += 5)
+                for (var memory = 0; memory <= 100; memory += 5)
+                    icons.GetIcon(cpu, memory);
+            Assert(icons.CachedIconCount == TrafficIcons.MaximumCachedIcons, "Combined usage readings must keep a bounded cache.");
         }
     }
 

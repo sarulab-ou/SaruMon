@@ -8,14 +8,13 @@ internal sealed class TrafficIcons : IDisposable
 {
     public static readonly Color ReceiveColor = Color.FromArgb(0, 140, 62);
     public static readonly Color SendColor = Color.FromArgb(210, 24, 35);
-    internal const int MaximumCachedIcons = 32;
+    internal const int MaximumCachedIcons = TrayIconCache<(int Receive, int Send, bool Offline)>.Capacity;
     private const double MinimumRate = 1024;
     private const double FullScaleRate = 16 * 1024 * 1024;
     private readonly int size;
     private readonly int borderWidth;
     private readonly int interiorSize;
-    private readonly LinkedList<BarIcon> icons = new();
-    private bool disposed;
+    private readonly TrayIconCache<(int Receive, int Send, bool Offline)> icons;
 
     public TrafficIcons(int size = 32)
     {
@@ -23,6 +22,7 @@ internal sealed class TrafficIcons : IDisposable
         this.size = size;
         borderWidth = TrayIconImage.FrameWidth(size);
         interiorSize = size - 2 * borderWidth;
+        icons = new(Create);
     }
 
     public Icon Idle => GetIcon(true, 0, 0);
@@ -30,29 +30,9 @@ internal sealed class TrafficIcons : IDisposable
 
     public Icon GetIcon(bool isAvailable, double downloadBytesPerSecond, double uploadBytesPerSecond)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
         var receive = isAvailable ? BarHeight(downloadBytesPerSecond) : 0;
         var send = isAvailable ? BarHeight(uploadBytesPerSecond) : 0;
-        var offline = !isAvailable;
-        for (var node = icons.First; node is not null; node = node.Next)
-        {
-            var cached = node.Value;
-            if (cached.Receive != receive || cached.Send != send || cached.Offline != offline) continue;
-            icons.Remove(node);
-            icons.AddFirst(node);
-            return cached.Icon;
-        }
-
-        var icon = Create(receive, send, offline);
-        icons.AddFirst(new BarIcon(receive, send, offline, icon));
-        // Evict the least recent icon. The icon currently assigned to the form
-        // and tray was just used at the last refresh, so it stays alive.
-        if (icons.Count > MaximumCachedIcons)
-        {
-            icons.Last!.Value.Icon.Dispose();
-            icons.RemoveLast();
-        }
-        return icon;
+        return icons.Get((receive, send, !isAvailable));
     }
 
     private int BarHeight(double rate)
@@ -64,12 +44,12 @@ internal sealed class TrafficIcons : IDisposable
         return 1 + (int)(fraction * (interiorSize - 1));
     }
 
-    private Icon Create(int receive, int send, bool offline)
+    private Icon Create((int Receive, int Send, bool Offline) key)
     {
+        var (receive, send, offline) = key;
         using var bitmap = new Bitmap(size, size);
         using var g = Graphics.FromImage(bitmap);
-        g.Clear(TrayIconImage.FrameColor);
-        g.FillRectangle(Brushes.White, borderWidth, borderWidth, interiorSize, interiorSize);
+        TrayIconImage.DrawFrame(g, size, borderWidth);
         if (offline)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -80,7 +60,7 @@ internal sealed class TrafficIcons : IDisposable
         }
         else
         {
-            var laneWidth = (interiorSize - 1) / 2;
+            var laneWidth = TrayIconImage.LaneSize(interiorSize);
             if (receive > 0)
             {
                 using var green = new SolidBrush(ReceiveColor);
@@ -102,13 +82,5 @@ internal sealed class TrafficIcons : IDisposable
         LineJoin = LineJoin.Round
     };
 
-    public void Dispose()
-    {
-        if (disposed) return;
-        disposed = true;
-        foreach (var entry in icons) entry.Icon.Dispose();
-        icons.Clear();
-    }
-
-    private sealed record BarIcon(int Receive, int Send, bool Offline, Icon Icon);
+    public void Dispose() => icons.Dispose();
 }

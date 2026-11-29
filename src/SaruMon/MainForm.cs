@@ -16,10 +16,10 @@ internal sealed class MainForm : Form
     private readonly TcpTrafficMeter tcpTrafficMeter = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly TrafficIcons icons = new(SystemInformation.SmallIconSize.Width);
-    private readonly CpuUsageIcons cpuIcons = new(SystemInformation.SmallIconSize.Width);
+    private readonly SystemUsageIcons systemIcons = new(SystemInformation.SmallIconSize.Width);
     private readonly CpuUsageMeter cpuMeter = new();
     private readonly NotifyIcon tray;
-    private readonly NotifyIcon cpuTray;
+    private readonly NotifyIcon systemTray;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
     private readonly ComboBox adapter = new() { DropDownStyle = ComboBoxStyle.DropDownList, MaxDropDownItems = 12, Dock = DockStyle.Fill, AccessibleName = "監視するインタフェース" };
     private readonly Label adapterDetail = new() { Dock = DockStyle.Fill, AutoEllipsis = true,
@@ -199,15 +199,15 @@ internal sealed class MainForm : Form
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("終了", null, (_, _) => RequestExit());
         tray = new NotifyIcon { Icon = icons.Idle, Text = "SaruMon", ContextMenuStrip = trayMenu, Visible = true };
-        cpuTray = new NotifyIcon
+        systemTray = new NotifyIcon
         {
-            Icon = cpuIcons.GetIcon(null),
-            Text = "SaruMon · CPU 使用率を計測中",
+            Icon = systemIcons.GetIcon(null, null),
+            Text = "SaruMon · CPU・メモリを計測中",
             ContextMenuStrip = trayMenu,
             Visible = true
         };
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
-        cpuTray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
+        systemTray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
         unicastOnly.CheckedChanged += (_, _) => SetUnicastOnlyIndicator(unicastOnly.Checked);
         unicastOnlyMenu.CheckedChanged += (_, _) => SetUnicastOnlyIndicator(unicastOnlyMenu.Checked);
         tcpIndicator.CheckedChanged += (_, _) => SetTcpActivityIndicator(tcpIndicator.Checked);
@@ -218,7 +218,7 @@ internal sealed class MainForm : Form
         timer.Tick += (_, _) =>
         {
             Poll();
-            UpdateCpuIndicator();
+            UpdateSystemIndicator();
         };
         timer.Start();
         Poll();
@@ -301,13 +301,16 @@ internal sealed class MainForm : Form
         RenderIndicator();
     }
 
-    private void UpdateCpuIndicator()
+    private void UpdateSystemIndicator()
     {
-        var percentage = cpuMeter.ReadPercentage();
-        var icon = cpuIcons.GetIcon(percentage);
-        if (!ReferenceEquals(cpuTray.Icon, icon)) cpuTray.Icon = icon;
-        var tooltip = percentage is int value ? $"SaruMon · CPU 使用率 {value}%" : "SaruMon · CPU 使用率を取得できません";
-        if (cpuTray.Text != tooltip) cpuTray.Text = tooltip;
+        var cpu = cpuMeter.ReadPercentage();
+        var memory = MemoryUsageMeter.ReadPercentage();
+        var icon = systemIcons.GetIcon(cpu, memory);
+        if (!ReferenceEquals(systemTray.Icon, icon)) systemTray.Icon = icon;
+        var tooltip = $"SaruMon · CPU {Usage(cpu)} / メモリ {Usage(memory)}";
+        if (systemTray.Text != tooltip) systemTray.Text = tooltip;
+
+        static string Usage(int? value) => value.HasValue ? $"{value.Value}%" : "取得不可";
     }
 
     private async Task SetTcpOnlyModeAsync(bool enabled)
@@ -456,7 +459,7 @@ internal sealed class MainForm : Form
     }
 
     private void ShowTrayHelp() => MessageBox.Show(this,
-        "1. タスクバー右端の ∧（隠れているアイコン）を開きます。\n2. SaruMon の通信量アイコンと CPU アイコンを、時計の近くの通知領域へドラッグします。\n\nCPU アイコンの青い棒は PC 全体の使用率です。マウスを重ねるとパーセントを確認できます。\n\nWindows の「タスクバーの設定 → その他のシステム トレイ アイコン」からも表示を選べます。同名の項目が複数ある場合は、現在表示されているアイコンを直接ドラッグしてください。\n\nスタートアップ登録は、ログイン時にアプリを起動する設定です。アイコンを常に表示する設定とは別です。",
+        "1. タスクバー右端の ∧（隠れているアイコン）を開きます。\n2. SaruMon の通信量アイコンと CPU・メモリのアイコンを、時計の近くの通知領域へドラッグします。\n\n上の青い棒は CPU、下のオレンジの棒は物理メモリの使用率です。左端が0%、右端が100%で、マウスを重ねると両方の使用率を確認できます。\n\nWindows の「タスクバーの設定 → その他のシステム トレイ アイコン」からも表示を選べます。同名の項目が複数ある場合は、現在表示されているアイコンを直接ドラッグしてください。\n\nスタートアップ登録は、ログイン時にアプリを起動する設定です。アイコンを常に表示する設定とは別です。",
         "SaruMon アイコンを常に表示する", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void ShowHelp() => MessageBox.Show(this,
@@ -503,13 +506,13 @@ internal sealed class MainForm : Form
         {
             timer.Stop(); timer.Dispose();
             tray.Visible = false;
-            cpuTray.Visible = false;
+            systemTray.Visible = false;
             var trayMenu = tray.ContextMenuStrip;
-            cpuTray.Dispose();
+            systemTray.Dispose();
             tray.Dispose();
             trayMenu?.Dispose();
             cpuMeter.Dispose();
-            cpuIcons.Dispose();
+            systemIcons.Dispose();
             tcpMonitor.Dispose();
             tips.Dispose();
             icons.Dispose();
