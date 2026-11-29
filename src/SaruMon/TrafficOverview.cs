@@ -29,9 +29,11 @@ internal sealed class TrafficOverview : UserControl
     private (string Id, string Addresses)? selection;
     private IPAddress[] addresses = [];
     private LiveSnapshot? snapshot;
+    private (ConnectionBaseline Tcp, ConnectionBaseline Udp)? resetBaseline;
     private bool byDestination;
     private bool updating;
     private bool reading;
+    private bool dnsRefreshQueued;
     private int revision;
 
     internal TrafficOverview(Func<IPAddress[], IReadOnlyList<TcpConnectionInfo>>? readTcp = null,
@@ -78,17 +80,22 @@ internal sealed class TrafficOverview : UserControl
 
         applications.Click += (_, _) => SelectGrouping(false);
         destinations.Click += (_, _) => SelectGrouping(true);
-        reset.Click += (_, _) => ResetRequested?.Invoke(this, EventArgs.Empty);
+        reset.Click += (_, _) =>
+        {
+            ResetConnections();
+            ResetRequested?.Invoke(this, EventArgs.Empty);
+        };
         reverseDns.CheckedChanged += (_, _) =>
         {
             if (!reverseDns.Checked) dns.Cancel();
             RenderConnections();
             ReverseDnsChanged?.Invoke(this, EventArgs.Empty);
         };
-        overview.Control.SelectionChanged += (_, _) => { if (!updating) RenderDetails(); };
-        details.Control.SelectionChanged += (_, _) => { if (!updating) RenderEndpoint(); };
-        overview.Control.Scroll += (_, _) => dns.Start();
-        details.Control.Scroll += (_, _) => dns.Start();
+        overview.Control.CurrentCellChanged += (_, _) => { if (!updating) RenderDetails(); };
+        details.Control.CurrentCellChanged += (_, _) => { if (!updating) RenderEndpoint(); };
+        overview.Control.Scroll += (_, _) => QueueDnsRefresh();
+        details.Control.Scroll += (_, _) => QueueDnsRefresh();
+        overview.Control.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders;
         details.Control.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders;
         details.Control.ShowCellToolTips = false;
         ProcessContextMenu.Attach(overview, Owners);
@@ -148,6 +155,7 @@ internal sealed class TrafficOverview : UserControl
     {
         if (!Disposing && !IsDisposed) refresh.Stop();
         dns.Cancel();
+        dnsRefreshQueued = false;
         revision++;
         base.OnHandleDestroyed(e);
     }
@@ -163,6 +171,7 @@ internal sealed class TrafficOverview : UserControl
         revision++;
         dns.Cancel();
         snapshot = null;
+        resetBaseline = null;
         RenderConnections();
         if (Visible && IsHandleCreated && next.Length > 0)
         {
@@ -172,20 +181,43 @@ internal sealed class TrafficOverview : UserControl
         else refresh.Stop();
     }
 
+    private void ResetConnections()
+    {
+        revision++;
+        dns.Cancel();
+        snapshot = null;
+        resetBaseline = (new ConnectionBaseline(), new ConnectionBaseline());
+        RenderConnections();
+        _ = RefreshConnectionsAsync();
+    }
+
     private async Task RefreshConnectionsAsync()
     {
-        if (reading || !Visible || !IsHandleCreated || IsDisposed || addresses.Length == 0) return;
+        if (reading || !Visible || !IsHandleCreated || Disposing || IsDisposed || addresses.Length == 0) return;
         reading = true;
         var requested = revision;
         var selected = addresses;
         try
         {
             var current = await Task.Run(() => ReadConnections(selected));
-            if (IsDisposed || !Visible || requested != revision) return;
-            snapshot = current;
+            if (IsDisposed || Disposing || !Visible || requested != revision) return;
+            snapshot = ApplyBaseline(current);
             RenderConnections();
         }
-        finally { reading = false; }
+        finally
+        {
+            reading = false;
+            if (requested != revision) _ = RefreshConnectionsAsync();
+        }
+    }
+
+    private LiveSnapshot ApplyBaseline(LiveSnapshot current)
+    {
+        if (resetBaseline is not { } baseline) return current;
+        var tcp = current.TcpCount.HasValue ? baseline.Tcp.Filter(current.Rows.Where(row => !row.IsUdp)) : [];
+        var udp = current.UdpCount.HasValue ? baseline.Udp.Filter(current.Rows.Where(row => row.IsUdp)) : [];
+        return new LiveSnapshot([..tcp, ..udp], current.TcpCount.HasValue ? tcp.Length : null,
+            current.UdpCount.HasValue ? udp.Length : null);
     }
 
     private LiveSnapshot ReadConnections(IPAddress[] selected)
@@ -232,7 +264,8 @@ internal sealed class TrafficOverview : UserControl
     private void RenderConnections()
     {
         listTitle.Text = snapshot is { } current
-            ? $"TCP 接続 {CountLabel(current.TcpCount)}" + (byDestination ? "" : $" · UDP ローカル {CountLabel(current.UdpCount)}")
+            ? (resetBaseline.HasValue ? "リセット後 · " : "") + $"TCP 接続 {CountLabel(current.TcpCount)}"
+                + (byDestination ? "" : $" · UDP ローカル {CountLabel(current.UdpCount)}")
             : addresses.Length == 0 ? "接続を表示できる回線がありません" : "接続とポートを取得中…";
         updating = true;
         try
@@ -258,8 +291,6 @@ internal sealed class TrafficOverview : UserControl
             }
             overview.Control.Columns[0].DefaultCellStyle.WrapMode = byDestination && reverseDns.Checked
                 ? DataGridViewTriState.True : DataGridViewTriState.False;
-            overview.Control.AutoSizeRowsMode = byDestination && reverseDns.Checked
-                ? DataGridViewAutoSizeRowsMode.DisplayedCellsExceptHeaders : DataGridViewAutoSizeRowsMode.None;
             details.Control.Columns[0].DefaultCellStyle.WrapMode = !byDestination && reverseDns.Checked
                 ? DataGridViewTriState.True : DataGridViewTriState.False;
             details.Control.Columns[3].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
@@ -305,6 +336,17 @@ internal sealed class TrafficOverview : UserControl
 
     private string AddressLabel(LiveSocket row) =>
         HostName(row) is { } name ? $"{row.Address}{Environment.NewLine}{name}" : row.Address;
+
+    private void QueueDnsRefresh()
+    {
+        if (updating || dnsRefreshQueued || !reverseDns.Checked || !IsHandleCreated || Disposing || IsDisposed) return;
+        dnsRefreshQueued = true;
+        BeginInvoke(() =>
+        {
+            dnsRefreshQueued = false;
+            dns.Start();
+        });
+    }
 
     private IEnumerable<IPAddress> DnsAddresses()
     {
@@ -364,6 +406,30 @@ internal sealed class TrafficOverview : UserControl
     }
 
     private sealed record LiveSnapshot(LiveSocket[] Rows, int? TcpCount, int? UdpCount);
+
+    private sealed class ConnectionBaseline
+    {
+        private Dictionary<SocketKey, int>? hidden;
+
+        internal LiveSocket[] Filter(IEnumerable<LiveSocket> observed)
+        {
+            var remaining = new Dictionary<SocketKey, int>();
+            var visible = new List<LiveSocket>();
+            foreach (var row in observed)
+            {
+                var key = new SocketKey(row.LocalAddress, row.LocalPort, row.Remote, row.TcpState, row.Owner.Identity);
+                var hiddenCount = hidden is null ? int.MaxValue : hidden.GetValueOrDefault(key);
+                var retained = remaining.GetValueOrDefault(key);
+                if (retained < hiddenCount) remaining[key] = retained + 1;
+                else visible.Add(row);
+            }
+            hidden = remaining;
+            return visible.ToArray();
+        }
+    }
+
+    private readonly record struct SocketKey(IPAddress LocalAddress, int LocalPort, IPEndPoint? Remote,
+        TcpState? State, ProcessIdentity Owner);
 
     private sealed record LiveSocket(IPAddress LocalAddress, int LocalPort, IPEndPoint? Remote, TcpState? TcpState, ProcessTarget Owner)
     {

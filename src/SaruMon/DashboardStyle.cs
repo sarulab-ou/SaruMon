@@ -73,8 +73,8 @@ internal sealed class ResultGrid
         Control.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         Control.CellValueNeeded += (_, e) =>
         {
-            if (e.RowIndex < rows.Length && e.ColumnIndex < rows[e.RowIndex].Cells.Length)
-                e.Value = rows[e.RowIndex].Cells[e.ColumnIndex];
+            if (RowAt(e.RowIndex) is { Cells: var cells } && (uint)e.ColumnIndex < (uint)cells.Length)
+                e.Value = cells[e.ColumnIndex];
         };
     }
 
@@ -85,7 +85,7 @@ internal sealed class ResultGrid
     internal IEnumerable<ResultRow> DisplayedRows()
     {
         var first = Control.FirstDisplayedScrollingRowIndex;
-        if (first < 0) return [];
+        if (first < 0 || first >= rows.Length || first >= Control.RowCount) return [];
         return rows.Skip(first).Take(Control.DisplayedRowCount(includePartialRow: true));
     }
 
@@ -98,7 +98,7 @@ internal sealed class ResultGrid
     internal void Headers(params (string Title, int Width)[] columns)
     {
         if (Control.Columns.Count == columns.Length && columns.Select((column, index) => Control.Columns[index].HeaderText == column.Title).All(same => same)) return;
-        Control.RowCount = 0;
+        Set([]);
         Control.Columns.Clear();
         foreach (var (title, width) in columns) AddColumn(title, width);
         Control.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
@@ -115,7 +115,13 @@ internal sealed class ResultGrid
     {
         var key = Selected?.Key;
         var scroll = Control.FirstDisplayedScrollingRowIndex;
-        var scrollKey = scroll >= 0 && scroll < rows.Length ? rows[scroll].Key : null;
+        var scrollKey = RowAt(scroll)?.Key;
+        if (updated.Length < Control.RowCount)
+        {
+            // Move off rows about to be removed before WinForms recalculates the viewport.
+            if (Control.CurrentCell is { } cell && cell.RowIndex >= updated.Length) Control.CurrentCell = null;
+            if (scroll >= updated.Length) Control.FirstDisplayedScrollingRowIndex = 0;
+        }
         rows = updated;
         Control.RowCount = rows.Length;
         if (rows.Length > 0)
