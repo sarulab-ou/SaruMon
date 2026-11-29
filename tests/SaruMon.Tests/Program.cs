@@ -52,7 +52,7 @@ internal static class Program
                 Console.WriteLine("Icon preview: " + Path.GetFullPath(args[1]));
                 return 0;
             }
-            var count = TrafficTests.Run() + TrafficIconsTests.Run()
+            var count = TrafficTests.Run() + TrafficIconsTests.Run() + DiskActivityTests.Run()
                 + TcpConnectionTests.Run() + UdpEndpointTests.Run() + ReverseDnsTests.Run() + UpdateTests.Run()
                 + UdpFlowTests.Run() + TrafficProtocolTests.Run() + ConnectionLogTests.Run()
                 + TcpPeerTests.Run() + TcpLogTests.Run()

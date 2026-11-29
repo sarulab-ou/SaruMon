@@ -20,6 +20,7 @@ internal sealed class MainForm : Form
     private readonly CpuUsageMeter cpuMeter = new();
     private readonly NotifyIcon tray;
     private readonly NotifyIcon systemTray;
+    private readonly DiskTrayIndicator diskTray;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
     private readonly ComboBox adapter = new() { DropDownStyle = ComboBoxStyle.DropDownList, MaxDropDownItems = 12, Dock = DockStyle.Fill, AccessibleName = "監視するインタフェース" };
     private readonly Label adapterDetail = new() { Dock = DockStyle.Fill, AutoEllipsis = true,
@@ -70,6 +71,7 @@ internal sealed class MainForm : Form
         var help = new ToolStripMenuItem("ヘルプ(&H)");
         help.DropDownItems.Add("使い方", null, (_, _) => ShowHelp());
         help.DropDownItems.Add("アイコンを常に表示するには", null, (_, _) => ShowTrayHelp());
+        help.DropDownItems.Add("ディスク読み書きアイコン", null, (_, _) => ShowDiskActivityHelp());
         help.DropDownItems.Add("更新を確認(&U)…", null, (_, _) => OpenUpdates());
         help.DropDownItems.Add(new ToolStripSeparator());
         help.DropDownItems.Add("SaruMon について", null, (_, _) => MessageBox.Show(this,
@@ -195,10 +197,6 @@ internal sealed class MainForm : Form
         trayMenu.Items.Add(unicastOnlyMenu);
         trayMenu.Items.Add(tcpIndicatorMenu);
         trayMenu.Items.Add(tcpOnlyMenu);
-        trayMenu.Items.Add("アイコンを常に表示するには", null, (_, _) => { ShowFromTray(); ShowTrayHelp(); });
-        trayMenu.Items.Add("更新を確認…", null, (_, _) => { ShowFromTray(); OpenUpdates(); });
-        trayMenu.Items.Add(new ToolStripSeparator());
-        trayMenu.Items.Add("終了", null, (_, _) => RequestExit());
         tray = new NotifyIcon { Icon = icons.Idle, Text = "SaruMon", ContextMenuStrip = trayMenu, Visible = true };
         systemTray = new NotifyIcon
         {
@@ -207,6 +205,11 @@ internal sealed class MainForm : Form
             ContextMenuStrip = trayMenu,
             Visible = true
         };
+        diskTray = new DiskTrayIndicator(trayMenu, settings, SaveDisplaySettings, ShowFromTray);
+        trayMenu.Items.Add("アイコンを常に表示するには", null, (_, _) => { ShowFromTray(); ShowTrayHelp(); });
+        trayMenu.Items.Add("更新を確認…", null, (_, _) => { ShowFromTray(); OpenUpdates(); });
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("終了", null, (_, _) => RequestExit());
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
         systemTray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
         unicastOnly.CheckedChanged += (_, _) => SetUnicastOnlyIndicator(unicastOnly.Checked);
@@ -216,10 +219,11 @@ internal sealed class MainForm : Form
         tcpOnlyMenu.Click += async (_, _) => await SetTcpOnlyModeAsync(!tcpOnlyMode);
         adapter.SelectedIndexChanged += (_, _) => SelectAdapter();
         RefreshAdapters();
-        timer.Tick += (_, _) =>
+        timer.Tick += async (_, _) =>
         {
             Poll();
             UpdateSystemIndicator();
+            await diskTray.UpdateAsync();
         };
         timer.Start();
         Poll();
@@ -460,8 +464,15 @@ internal sealed class MainForm : Form
     }
 
     private void ShowTrayHelp() => MessageBox.Show(this,
-        "1. タスクバー右端の ∧（隠れているアイコン）を開きます。\n2. SaruMon の通信量アイコンと CPU・メモリのアイコンを、時計の近くの通知領域へドラッグします。\n\n上の青い棒は CPU、下の黒い棒は物理メモリの使用率です。左端が0%、右端が100%で、マウスを重ねると両方の使用率を確認できます。\n\nWindows の「タスクバーの設定 → その他のシステム トレイ アイコン」からも表示を選べます。同名の項目が複数ある場合は、現在表示されているアイコンを直接ドラッグしてください。\n\nスタートアップ登録は、ログイン時にアプリを起動する設定です。アイコンを常に表示する設定とは別です。",
+        "1. タスクバー右端の ∧（隠れているアイコン）を開きます。\n2. SaruMon の通信量、CPU・メモリ、ディスク読み書きのアイコンを、時計の近くの通知領域へドラッグします。\n\n上の青い棒は CPU、下の黒い棒は物理メモリの使用率です。左端が0%、右端が100%で、マウスを重ねると両方の使用率を確認できます。\n\nWindows の「タスクバーの設定 → その他のシステム トレイ アイコン」からも表示を選べます。同名の項目が複数ある場合は、現在表示されているアイコンを直接ドラッグしてください。\n\nスタートアップ登録は、ログイン時にアプリを起動する設定です。アイコンを常に表示する設定とは別です。",
         "SaruMon アイコンを常に表示する", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+    private void ShowDiskActivityHelp() => MessageBox.Show(this,
+        "左の紫の棒は読み込みで、上から下へ伸びます。右のオレンジの棒は書き込みで、下から上へ伸びます。\n"
+        + "棒は約1秒ごとに更新します。灰色の印は取得不可を表します。マウスを重ねると、ディスク名と両方の速度（MB/s）が分かります。\n\n"
+        + "通知領域の右クリックメニューの「表示するディスク」で対象を選べます。初期設定の「Windows のディスク（自動）」は、Windows が入っている物理ディスクを表示します。\n"
+        + "「ディスク読み書きを表示」のチェックを外すと、アイコンを隠して計測を止めます。設定は次回起動時にも引き継ぎます。",
+        "SaruMon ディスク読み書きアイコン", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void ShowHelp() => MessageBox.Show(this,
         "1. 監視するインタフェースを選択します。\n2. 通知領域に格納すると、白地の棒グラフで通信量を確認できます。\n\n左の緑は受信で、上から下へ伸びます。右の赤は送信で、下から上へ伸びます。\n1秒ごとに、通信量に応じて1ピクセル刻みで伸びます。約8.2 kbps以下の通信は1ピクセル、約134.2 Mbps以上は最大の高さです。\n通信がない方向の棒は消え、未接続はオレンジの × です。\n「ユニキャスト通信だけで棒を表示」をオンにすると、ユニキャスト通信があった方向だけ棒を表示します。高さはその方向の全通信量です。\n管理者権限は不要で、TCP・UDPとLAN内の個別通信を含みます。設定は次回起動時も引き継ぎます。\n「TCP通信の目安で棒を表示」では、選択した回線とPC全体のTCPで同じ区間に通信が増えた方向を表示します。高さはその方向の全通信量です。\nPC内や別回線のTCPが選択回線のUDPと重なると点灯する場合があります。管理者権限は不要です。\n通知領域メニューの「通知領域をTCP通信だけにする（管理者権限）」をオンにすると、選択インタフェースのTCPの棒と速度を通知領域に表示します。\nPC内で完結する通信は除きます。TCP観測は起動時にオフです。\n「通信量」タブには、回線全体の速度・合計・直近5分のグラフと、現在のTCP接続を表示します。\n通常権限で「アプリ別」にTCP接続とUDPのローカルIP・ポート・PIDを表示します。UDPの宛先IP・ポートは「調査」で確認できます。\n「DNSで逆引き」をオンにすると、TCP宛先IPに取得できたホスト名を添えます。\n速度はビット毎秒（bps、kbps、Mbpsなど）で表示します。合計の単位はバイトです。\n合計は現在のインタフェースを選択してからの通信量です。\n\n「調査」タブの「記録開始（管理者）」でTCP・UDP通信を記録します。\n「アプリ別」または「宛先別」でまとめ、同じIPへの通信の内訳を確認できます。\n「DNSで逆引き」をオンにすると、TCP・UDPの宛先IPにホスト名を添えます。\n上りはTCPとUDPの合計、下りはTCPの観測量です。\n停止後も「調査レポート…」でMarkdown、「全件CSV…」で集計を保存できます。\n\n「タスク」タブで実行中のプロセス、CPU使用率、メモリ、親プロセスなどを確認できます。列見出しで並べ替えられます。\n各タブの一覧で右クリックすると、タスクの終了を要求できます。強制終了は対象のPIDを確認してから実行します。\n\nアイコンが隠れている場合は、タスクバー右端の ∧ を開き、SaruMon を時計の近くへドラッグしてください。\nアイコンのクリック、または SaruMon の再起動で画面が開きます。\n終了するには、メニューの「終了」を選びます。\n\n更新は「ヘルプ → 更新を確認」から実行できます。",
@@ -506,6 +517,7 @@ internal sealed class MainForm : Form
         if (disposing)
         {
             timer.Stop(); timer.Dispose();
+            diskTray.Dispose();
             tray.Visible = false;
             systemTray.Visible = false;
             var trayMenu = tray.ContextMenuStrip;

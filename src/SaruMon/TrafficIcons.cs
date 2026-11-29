@@ -30,18 +30,9 @@ internal sealed class TrafficIcons : IDisposable
 
     public Icon GetIcon(bool isAvailable, double downloadBytesPerSecond, double uploadBytesPerSecond)
     {
-        var receive = isAvailable ? BarHeight(downloadBytesPerSecond) : 0;
-        var send = isAvailable ? BarHeight(uploadBytesPerSecond) : 0;
+        var receive = isAvailable ? TrayIconImage.RateHeight(downloadBytesPerSecond, MinimumRate, FullScaleRate, interiorSize) : 0;
+        var send = isAvailable ? TrayIconImage.RateHeight(uploadBytesPerSecond, MinimumRate, FullScaleRate, interiorSize) : 0;
         return icons.Get((receive, send, !isAvailable));
-    }
-
-    private int BarHeight(double rate)
-    {
-        if (!double.IsFinite(rate) || rate <= 0) return 0;
-        if (rate <= MinimumRate) return 1;
-        if (rate >= FullScaleRate) return interiorSize;
-        var fraction = Math.Log2(rate / MinimumRate) / Math.Log2(FullScaleRate / MinimumRate);
-        return 1 + (int)(fraction * (interiorSize - 1));
     }
 
     private Icon Create((int Receive, int Send, bool Offline) key)
