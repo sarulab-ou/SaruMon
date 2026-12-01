@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -14,8 +15,10 @@ internal static class TrafficIconsTests
         CacheRemainsBounded();
         DisposedCacheCannotReturnReleasedIcons();
         SystemBarsFillByPercentage();
+        CpuUsageUsesTheLastFourSeconds();
+        FrequencyUsesTheFirmwareMaximum();
         Assert(MemoryUsageMeter.ReadPercentage() is >= 0 and <= 100, "Windows must report physical memory use as a percentage.");
-        return 6;
+        return 8;
     }
 
     private static void BarsGrowFromOppositeEdges()
@@ -24,7 +27,7 @@ internal static class TrafficIconsTests
         {
             using var icons = new TrafficIcons(size);
             using var systemIcons = new SystemUsageIcons(size);
-            using var system = systemIcons.GetIcon(50, 75).ToBitmap();
+            using var system = systemIcons.GetIcon(50, 25, 75).ToBitmap();
             using var idle = icons.Idle.ToBitmap();
             using var receive = icons.GetIcon(true, 128 * 1024, 0).ToBitmap();
             using var send = icons.GetIcon(true, 0, 128 * 1024).ToBitmap();
@@ -114,42 +117,92 @@ internal static class TrafficIconsTests
         {
             using var icons = new SystemUsageIcons(size);
             var interior = size - 2 * border;
-            var lane = (interior - 1) / 2;
+            var lane = (interior - 2) / 3;
+            var middle = border + lane + 1;
+            var bottom = size - border - lane;
             var blue = Color.FromArgb(0, 105, 200).ToArgb();
+            var cyan = Color.FromArgb(0, 166, 196).ToArgb();
             var black = Color.Black.ToArgb();
             var white = Color.White.ToArgb();
             var frame = Color.FromArgb(181, 181, 186).ToArgb();
-            foreach (var (cpu, memory, cpuWidth, memoryWidth) in new[]
+            foreach (var (cpu, frequency, memory, cpuWidth, frequencyWidth, memoryWidth) in new[]
             {
-                (0, 0, 0, 0), (50, 75, interior / 2, 75 * interior / 100), (100, 100, interior, interior),
-                (1, 99, 1, interior - 1), (110, -5, interior, 0)
+                (0, 0, 0, 0, 0, 0),
+                (50, 25, 75, interior / 2, interior / 4, 75 * interior / 100),
+                (100, 100, 100, interior, interior, interior),
+                (1, 99, 99, 1, interior - 1, interior - 1),
+                (110, 120, -5, interior, interior, 0)
             })
             {
-                using var bitmap = icons.GetIcon(cpu, memory).ToBitmap();
+                using var bitmap = icons.GetIcon(cpu, frequency, memory).ToBitmap();
                 for (var y = 0; y < size; y++)
                 for (var x = 0; x < size; x++)
                 {
                     var outside = x < border || x >= size - border || y < border || y >= size - border;
                     var expected = outside ? frame : y < border + lane && x < border + cpuWidth ? blue
-                        : y >= size - border - lane && x < border + memoryWidth ? black : white;
+                        : y >= middle && y < bottom - 1 && x < border + frequencyWidth ? cyan
+                        : y >= bottom && x < border + memoryWidth ? black : white;
                     Assert(bitmap.GetPixel(x, y).ToArgb() == expected,
-                        "Both lanes must independently fill from the left and preserve the white separation and gray frame.");
+                        "All three lanes must independently fill from the left and preserve the white separation and gray frame.");
                 }
             }
-            using var missingCpu = icons.GetIcon(null, 100).ToBitmap();
-            using var missingMemory = icons.GetIcon(100, null).ToBitmap();
+            using var missingCpu = icons.GetIcon(null, 100, 100).ToBitmap();
+            using var missingFrequency = icons.GetIcon(100, null, 100).ToBitmap();
+            using var missingMemory = icons.GetIcon(100, 100, null).ToBitmap();
             var center = size / 2;
             var markerOffset = (lane - Math.Min(lane, border)) / 2;
+            var middleHeight = bottom - 1 - middle;
             Assert(missingCpu.GetPixel(center, border + markerOffset).ToArgb() != white
                 && missingCpu.GetPixel(center, size - border - 1).ToArgb() == black
+                && missingFrequency.GetPixel(center, middle + (middleHeight - Math.Min(middleHeight, border)) / 2).ToArgb() != white
+                && missingFrequency.GetPixel(center, border).ToArgb() == blue
+                && missingFrequency.GetPixel(center, size - border - 1).ToArgb() == black
                 && missingMemory.GetPixel(center, border).ToArgb() == blue
                 && missingMemory.GetPixel(center, size - border - lane + markerOffset).ToArgb() != white,
                 "Each unavailable lane must remain distinguishable from zero without masking the other reading.");
-            Assert(ReferenceEquals(icons.GetIcon(50, 50), icons.GetIcon(51, 51)), "Equal pixel widths must reuse the cached icon.");
+            Assert(ReferenceEquals(icons.GetIcon(50, 50, 50), icons.GetIcon(51, 51, 51)), "Equal pixel widths must reuse the cached icon.");
             for (var cpu = 0; cpu <= 100; cpu += 5)
                 for (var memory = 0; memory <= 100; memory += 5)
-                    icons.GetIcon(cpu, memory);
+                    icons.GetIcon(cpu, 100 - cpu, memory);
             Assert(icons.CachedIconCount == TrafficIcons.MaximumCachedIcons, "Combined usage readings must keep a bounded cache.");
+        }
+    }
+
+    private static void CpuUsageUsesTheLastFourSeconds()
+    {
+        const long second = TimeSpan.TicksPerSecond;
+        var window = new CpuUsageWindow();
+        Assert(window.Add(20, second) == 20 && window.Add(100, 3 * second) == 80,
+            "Usage must weight each sample by its measurement duration.");
+        Assert(window.Add(30, 2 * second) == 65 && window.Add(10, 4 * second) == 10,
+            "Samples and partial samples outside four seconds must expire.");
+        Assert(window.Add(null, second) is null && window.Add(90, second) == 90,
+            "After an unavailable sample, usage must start a fresh window.");
+    }
+
+    private static void FrequencyUsesTheFirmwareMaximum()
+    {
+        const int header = 8;
+        const int record = 27;
+        var firmware = new byte[header + 3 * record];
+        BinaryPrimitives.WriteUInt32LittleEndian(firmware.AsSpan(4), 3 * record);
+        WriteProcessor(firmware.AsSpan(header), 4200, true);
+        WriteProcessor(firmware.AsSpan(header + record), 5100, true);
+        WriteProcessor(firmware.AsSpan(header + 2 * record), 6000, false);
+        Assert(CpuMaximumFrequency.ParseMHz(firmware) == 5100 && CpuMaximumFrequency.ParseMHz(firmware.AsSpan(0, 30)) is null,
+            "Use the greatest populated processor maximum and reject a truncated table.");
+        Assert(new CpuTrayReading(41, 2550, 5100).FrequencyPercentage == 50
+            && new CpuTrayReading(41, 5300, 5100).FrequencyPercentage == 100
+            && new CpuTrayReading(41, 2550, null).FrequencyPercentage is null,
+            "Clock speed must use a known hardware maximum and saturate at 100 percent.");
+
+        static void WriteProcessor(Span<byte> data, ushort max, bool populated)
+        {
+            data[0] = 4;
+            data[1] = 25;
+            data[5] = 3;
+            data[24] = populated ? (byte)0x41 : (byte)0;
+            BinaryPrimitives.WriteUInt16LittleEndian(data[20..], max);
         }
     }
 

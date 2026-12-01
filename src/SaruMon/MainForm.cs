@@ -172,8 +172,8 @@ internal sealed class MainForm : Form
         tray = new NotifyIcon { Icon = icons.Idle, Text = "SaruMon", ContextMenuStrip = trayMenu, Visible = true };
         systemTray = new NotifyIcon
         {
-            Icon = systemIcons.GetIcon(null, null),
-            Text = "SaruMon · CPU・メモリを計測中",
+            Icon = systemIcons.GetIcon(null, null, null),
+            Text = "SaruMon · CPU・周波数・メモリを計測中",
             ContextMenuStrip = trayMenu,
             Visible = true
         };
@@ -332,11 +332,13 @@ internal sealed class MainForm : Form
 
     private void UpdateSystemIndicator()
     {
-        var cpu = cpuMeter.ReadPercentage();
+        var cpu = cpuMeter.Read();
         var memory = MemoryUsageMeter.ReadPercentage();
-        var icon = systemIcons.GetIcon(cpu, memory);
+        var icon = systemIcons.GetIcon(cpu.UsagePercentage, cpu.FrequencyPercentage, memory);
         if (!ReferenceEquals(systemTray.Icon, icon)) systemTray.Icon = icon;
-        var tooltip = $"SaruMon · CPU {Usage(cpu)} / メモリ {Usage(memory)}";
+        var frequency = cpu.FrequencyMHz is double mhz ? $"{mhz / 1000:0.00} GHz" : "取得不可";
+        if (cpu.MaximumMHz is int maximum) frequency += $"（最大 {maximum / 1000d:0.00} GHz）";
+        var tooltip = $"SaruMon · CPU {Usage(cpu.UsagePercentage)} / 周波数 {frequency} / メモリ {Usage(memory)}";
         if (systemTray.Text != tooltip) systemTray.Text = tooltip;
 
         static string Usage(int? value) => value.HasValue ? $"{value.Value}%" : "取得不可";
@@ -488,7 +490,7 @@ internal sealed class MainForm : Form
     }
 
     private void ShowTrayHelp() => MessageBox.Show(this,
-        "1. タスクバー右端の ∧（隠れているアイコン）を開きます。\n2. SaruMon の通信量、CPU・メモリ、ディスク読み書きのアイコンを、時計の近くの通知領域へドラッグします。\n\n上の青い棒は CPU、下の黒い棒は物理メモリの使用率です。左端が0%、右端が100%で、マウスを重ねると両方の使用率を確認できます。\n\nWindows の「タスクバーの設定 → その他のシステム トレイ アイコン」からも表示を選べます。同名の項目が複数ある場合は、現在表示されているアイコンを直接ドラッグしてください。\n\nスタートアップ登録は、ログイン時にアプリを起動する設定です。アイコンを常に表示する設定とは別です。",
+        "1. タスクバー右端の ∧（隠れているアイコン）を開きます。\n2. SaruMon の通信量、CPU・メモリ、ディスク読み書きのアイコンを、時計の近くの通知領域へドラッグします。\n\n上の青い棒は CPU 使用率、中央のシアンは CPU の動作周波数、下の黒い棒は物理メモリの使用率です。\nCPU 使用率は直近約4秒の平均です。動作周波数は、ファームウェアが報告する最大周波数で棒がいっぱいになります。\nマウスを重ねると使用率と現在・最大周波数を確認できます。\n\nWindows の「タスクバーの設定 → その他のシステム トレイ アイコン」からも表示を選べます。同名の項目が複数ある場合は、現在表示されているアイコンを直接ドラッグしてください。\n\nスタートアップ登録は、ログイン時にアプリを起動する設定です。アイコンを常に表示する設定とは別です。",
         "SaruMon アイコンを常に表示する", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void ShowDiskActivityHelp() => MessageBox.Show(this,
