@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using SaruMon.Monitoring;
 
 namespace SaruMon;
@@ -12,7 +13,8 @@ internal static class ProcessContextMenu
         table.Disposed += (_, _) => menu.Dispose();
         table.CellMouseUp += (_, e) =>
         {
-            if (e.Button != MouseButtons.Right || e.RowIndex < 0 || e.ColumnIndex < 0) return;
+            if (e.Button != MouseButtons.Right || (uint)e.RowIndex >= (uint)table.RowCount
+                || (uint)e.ColumnIndex >= (uint)table.ColumnCount) return;
             table.CurrentCell = table.Rows[e.RowIndex].Cells[e.ColumnIndex];
             Show(table.PointToClient(Cursor.Position));
         };
@@ -27,9 +29,22 @@ internal static class ProcessContextMenu
         void Show(Point point)
         {
             if (grid.Selected is not { } row) return;
+            var text = grid.FormatRowText(row);
             foreach (var item in menu.Items.Cast<ToolStripItem>().ToArray()) item.Dispose();
+            menu.Items.Add("コピー", null, (_, _) => Copy(table, text));
+            menu.Items.Add(new ToolStripSeparator());
             menu.Items.AddRange(CreateItems(table, targets(row.Value)));
             menu.Show(table, point);
+        }
+    }
+
+    private static void Copy(Control owner, string text)
+    {
+        try { Clipboard.SetText(text); }
+        catch (ExternalException)
+        {
+            MessageBox.Show(owner, "クリップボードにコピーできませんでした。もう一度お試しください。",
+                "コピー", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
     }
 

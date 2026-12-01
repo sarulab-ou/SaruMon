@@ -80,6 +80,12 @@ internal sealed class ResultGrid
 
     internal ResultRow? Selected => Control.CurrentCell is { RowIndex: var index } ? RowAt(index) : null;
 
+    internal string FormatRowText(ResultRow row) => string.Join(Environment.NewLine, Control.Columns
+        .Cast<DataGridViewColumn>()
+        .Where(column => column.Visible && column.Index < row.Cells.Length)
+        .OrderBy(column => column.DisplayIndex)
+        .Select(column => $"{column.HeaderText}\t{row.Cells[column.Index].ReplaceLineEndings(Environment.NewLine + "\t")}"));
+
     private ResultRow? RowAt(int index) => index >= 0 && index < rows.Length ? rows[index] : null;
 
     internal IEnumerable<ResultRow> DisplayedRows()
